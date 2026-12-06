@@ -1,119 +1,61 @@
-"""监控引擎。对应逆向 engine.MonitorEngine + ContentChecker。
-后台循环:到点的目标 -> 真实浏览器抓新作品 -> 入库 -> 下载。
-"""
+"""多平台监控、发布与社交互动调度引擎核心编排器（生命周期、风控闸门与主调度循环）。"""
 from __future__ import annotations
 
-import asyncio
-import json
-import logging
-import random
-import time
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
-from pathlib import Path
 from typing import Optional
+import asyncio
+import json
+import random
+import time
 
+from sqlalchemy import or_
 from sqlmodel import select
 
-from ..browser import (BrowserManager, fetch_videos, fetch_comments,
-                       fetch_creator_comments, fetch_self_profile,
-                       fetch_xhs_notes, fetch_xhs_search, fetch_xhs_note_detail,
-                       fetch_xhs_comments, fetch_xhs_self_profile,
-                       post_comment_browser,
-                       fetch_ks_videos, fetch_ks_comments, fetch_ks_self_profile,
-                       post_ks_comment,
-                       fetch_channels_works, fetch_channels_comments,
-                       fetch_channels_self_profile, post_channels_comment,
-                       fetch_account_works,
-                       do_follow, send_dm, send_dm_api)
-from . import compose
-from ..config import Config
-from ..db import get_session
-from ..platforms.douyin import (parse_aweme, parse_comment, parse_creator_comment,
-                      parse_self_user, DouyinClient, publish_douyin,
-                      cookie_from_state as dy_cookie_from_state)
-from ..platforms.douyin.extract import Aweme, MediaItem
-from ..platforms.xhs import (parse_note_brief, parse_note_detail,
-                   parse_comment as parse_xhs_comment,
-                   flatten_comments as flatten_xhs_comments,
-                   parse_self_user as parse_xhs_self_user,
-                   XhsApiClient, XhsApiError, cookie_str_from_state, has_a1,
-                   publish_xhs, creator_check)
-from ..platforms.kuaishou import (parse_ks_feed, parse_ks_comment,
-                   flatten_ks_comments, parse_self_user as parse_ks_self_user,
-                   publish_kuaishou)
-from ..platforms.channels import (parse_channels_feed, parse_channels_comment,
-                   flatten_channels_comments, parse_self_user as parse_channels_self_user,
-                   publish_channels)
-from ..models import (ContentRecord, CommentRecord, CommentRule, CommentTask,
-                      CommentWatch, DouyinAccount, MonitorTarget,
-                      NotificationChannel, PublishTask, AccountActionTask,
-                      FollowEdge, DmConversation, AccountWork, AccountStatSnapshot)
-from ..notifier import notify_all
-from ..netfp import probe_ip_region
-from ..settings import get_setting
-from .downloader import Downloader
-
-MAX_AUTO_RETRY = 3
-
-log = logging.getLogger("creatorhub.engine")
-
-# 账号时区 -> 期望出口国家(ISO2)。仅列常见,匹配不到则跳过地区校验。
-_TZ_COUNTRY = {
-    "Asia/Shanghai": "CN", "Asia/Chongqing": "CN", "Asia/Urumqi": "CN",
-    "Asia/Hong_Kong": "HK", "Asia/Macau": "MO", "Asia/Taipei": "TW",
-}
+from app.account_lifecycle import AccountUnavailableError
+from app.browser import BrowserManager
+from app.config import Config
+from app.db import get_session
+from app.engine.collection import KeywordCollector
+from app.engine.dm_automation import XhsDmAutomation
+from app.engine.downloader import Downloader
+from app.engine.monitor_helpers import _AccountCheckBusy, _WRITE_SUBMIT_PREFIX, log
+from app.models import AccountActionTask, CommentTask, CommentWatch, DanmakuWatch, DouyinAccount, KeywordCollectionJob, MonitorTarget, PublishTask
+from app.operations import record_account_operation
+from app.platforms.xhs import XhsApiError
+from app.profiles import account_requires_dedicated_proxy, pick_ephemeral_proxy, resolve_pool_proxy_row
+from app.progress_hub import progress_hub
+from app.risk import OperationKind, RiskCategory, RiskController, classify_platform_error
+from app.engine.action_jobs import ActionJobMixin
+from app.engine.comment_rules_runner import CommentRuleRunnerMixin
+from app.engine.comment_task_runner import CommentTaskRunnerMixin
+from app.engine.comment_watches import CommentWatchMixin
+from app.engine.comment_watches_ext import CommentWatchPlatformsMixin
+from app.engine.danmaku_watches import DanmakuWatchMixin
+from app.engine.download_jobs import MediaDownloadMixin
+from app.engine.health_probes import HealthProbeMixin
+from app.engine.publish_jobs import PublishJobMixin
+from app.engine.target_scans import TargetScanMixin
+from app.engine.target_scans_notes import NoteTargetScanMixin
+from app.engine.target_scans_social import SocialTargetScanMixin
+from app.engine.work_sync import WorkSyncMixin
 
 
-def _loads(s: str) -> dict:
-    try:
-        return json.loads(s or "{}")
-    except Exception:
-        return {}
-
-
-def _loads_list(s: str) -> list:
-    try:
-        v = json.loads(s or "[]")
-        return v if isinstance(v, list) else []
-    except Exception:
-        return []
-
-
-def _select_douyin_awemes(items: list, quality: str, first_scan: bool,
-                          monitor_since: int, initial_backfill_count: int) -> list[Aweme]:
-    """按发布时间稳定排序，并应用“订阅后新增 + 可选首次回填”策略。"""
-    parsed = []
-    seen = set()
-    for item in items:
-        aw = parse_aweme(item, quality)
-        if not aw or aw.aweme_id in seen:
-            continue
-        seen.add(aw.aweme_id)
-        parsed.append(aw)
-    parsed.sort(key=lambda aw: (aw.create_time, aw.aweme_id), reverse=True)
-
-    if not first_scan:
-        # create_time 缺失时宁可保留，避免平台字段小改后静默漏掉真正的新作品。
-        return [aw for aw in parsed
-                if not aw.create_time or aw.create_time >= monitor_since]
-    if initial_backfill_count < 0:
-        return parsed
-
-    current = [aw for aw in parsed
-               if aw.create_time and aw.create_time >= monitor_since]
-    historical = [aw for aw in parsed
-                  if aw.create_time and aw.create_time < monitor_since]
-    return current + historical[:max(0, initial_backfill_count)]
-
-
-def _douyin_scan_since(monitor_since: int, known_create_times: list[int]) -> int:
-    """给旧版残缺首扫留出自愈窗口，但不回退到整个账号历史。"""
-    latest_known = max((ts or 0 for ts in known_create_times), default=0)
-    return min(monitor_since, latest_known) if latest_known else monitor_since
-
-
-class MonitorEngine:
+class MonitorEngine(
+    HealthProbeMixin,
+    TargetScanMixin,
+    SocialTargetScanMixin,
+    NoteTargetScanMixin,
+    DanmakuWatchMixin,
+    CommentWatchMixin,
+    WorkSyncMixin,
+    CommentWatchPlatformsMixin,
+    PublishJobMixin,
+    CommentRuleRunnerMixin,
+    ActionJobMixin,
+    CommentTaskRunnerMixin,
+    MediaDownloadMixin,
+):
     def __init__(self, cfg: Config, browser: BrowserManager):
         self.cfg = cfg
         self.browser = browser
@@ -121,20 +63,106 @@ class MonitorEngine:
             cfg.engine.media_dir, cfg.engine.user_agent,
             cfg.engine.download_timeout_seconds,
         )
+        self.keyword_collector = KeywordCollector(cfg, browser, self.downloader)
+        self.dm_automation = XhsDmAutomation(cfg, browser)
+        self.dm_automation.set_wake_callback(self._on_xhs_dm_wake)
+        self._dm_poll_locks: dict[int, asyncio.Lock] = {}
+        self._dm_event_sink = None
         self._sem = asyncio.Semaphore(cfg.engine.worker_pool_size)
         # 限制并发抓取的目标数(多个浏览器上下文并行,但不无限开)
         self._scan_sem = asyncio.Semaphore(max(1, cfg.engine.scan_concurrency))
         # 同一时刻最多并发活跃的账号数(错峰,降低"多号同时活跃"特征)
         self._active_sem = asyncio.Semaphore(max(1, cfg.engine.active_accounts))
         self._inflight: set = set()           # 正在抓取的目标,避免同目标并发
-        self._publish_sem = asyncio.Semaphore(1)   # 发布串行(有头浏览器,一次一个)
+        self._publish_sem = asyncio.Semaphore(1)      # 有头浏览器发布串行(防止多窗抢焦点)
+        self._api_publish_sem = asyncio.Semaphore(3)  # 纯 API 发布独立并发通道
         self._publishing: set[int] = set()
+        self._publish_stages: dict[int, str] = {}
+        self._publish_worker_task: Optional[asyncio.Task] = None
         self._commenting: set[int] = set()         # 正在执行的评论任务 id
         self._actioning: set[int] = set()           # 正在执行的写操作任务 id
-        self._last_acct_check = time.time()   # 上次账号体检时间
+        self._collection_tasks: dict[int, asyncio.Task] = {}  # 一次性关键词采集
+        self._last_acct_check = 0.0   # 启动后首轮校验，不沿用历史“正常”状态
+        self._last_shipinhao_check = 0.0  # 视频号独立高频保活计时
+        self._pending_account_checks: set[int] = set()
         self._geo_checked: dict = {}          # account_id -> 已校验过地区的代理(避免重复探测)
+        self.risk = RiskController(cfg)
+        self._last_risk_prune_day = None
         self._task: Optional[asyncio.Task] = None
+        self._last_loop_tick_at: Optional[datetime] = None
+        self._loop_tick_count: int = 0
         self._running = False
+
+    async def _xhs_gap(self, seconds: float | None = None) -> None:
+        base = max(0.0, float(
+            self.cfg.engine.xhs_item_gap_seconds
+            if seconds is None else seconds))
+        if not base:
+            return
+        jitter = min(1.0, max(
+            0.0, float(self.cfg.engine.xhs_request_jitter or 0.0)))
+        await asyncio.sleep(base * random.uniform(1.0, 1.0 + jitter))
+
+    def _xhs_browser_reads_enabled(self) -> bool:
+        return bool(
+            self.cfg.engine.xhs_read_mode == "browser"
+            and callable(getattr(self.browser, "visible_page", None))
+        )
+
+    def _twitter_effective_read_mode(self, identity_or_account=None) -> str:
+        """解析 X (Twitter) 实际读取模式；发布主号与比特浏览器账号默认走隔离浏览器，避免与裸 HTTP 混跑。"""
+        configured = str(getattr(self.cfg.engine, "twitter_read_mode", "hybrid") or "hybrid").strip().lower()
+        if configured not in {"hybrid", "api", "browser"}:
+            configured = "hybrid"
+        if identity_or_account is not None and self.browser is not None:
+            resolver = getattr(self.browser, "effective_browser_backend", None)
+            if callable(resolver):
+                try:
+                    if resolver(identity_or_account) == "bitbrowser":
+                        return "browser"
+                except Exception:
+                    pass
+            elif str(getattr(identity_or_account, "browser_backend", "") or "").strip().lower() == "bitbrowser":
+                return "browser"
+            if (
+                bool(getattr(self.cfg.engine, "twitter_publish_role_force_browser", True))
+                and str(getattr(identity_or_account, "account_role", "") or "").strip().lower() == "publish"
+            ):
+                return "browser"
+        return configured
+
+    def _direct_request_ua(self, identity_or_account) -> str:
+        if identity_or_account is None:
+            return self.cfg.engine.user_agent
+        target = identity_or_account
+        if not hasattr(target, "key"):
+            builder = getattr(self.browser, "identity_for", None)
+            if callable(builder):
+                try:
+                    target = builder(target)
+                except Exception:
+                    pass
+        resolver = getattr(self.browser, "direct_request_user_agent", None)
+        if callable(resolver):
+            try:
+                return resolver(target)
+            except Exception:
+                pass
+        return str(getattr(target, "ua", "") or self.cfg.engine.user_agent)
+
+    @staticmethod
+    def _raise_severe_xhs_read_error(error) -> None:
+        if not error:
+            return
+        category, signal = classify_platform_error(error)
+        if category not in {
+                RiskCategory.RISK, RiskCategory.AUTH, RiskCategory.NETWORK}:
+            return
+        if isinstance(error, BaseException):
+            raise error
+        raise XhsApiError(
+            str(error), category=category.value,
+            signal=signal or "browser_read_error")
 
     def start(self):
         if self._task is None:
@@ -142,2146 +170,1089 @@ class MonitorEngine:
             self._task = asyncio.create_task(self._loop())
             log.info("监控引擎已启动")
 
+    def recover_interrupted_tasks(self, *, now: datetime | None = None,
+                                  delay_seconds: int = 300) -> int:
+        """Never replay a write whose outcome was lost during a restart."""
+        # Keep delay_seconds for older callers; interrupted writes no longer
+        # have an automatic retry deadline.
+        recovered = 0
+        with get_session() as s:
+            for model, transient in (
+                    (CommentTask, "doing"),
+                    (AccountActionTask, "doing"),
+                    (PublishTask, "publishing")):
+                rows = s.exec(select(model).where(model.status == transient)).all()
+                for row in rows:
+                    # Not every platform adapter can durably signal the exact
+                    # submit boundary. A missing marker is not proof of no
+                    # submission, including for legacy API-mode writes.
+                    row.status = "uncertain"
+                    row.scheduled_at = None
+                    if hasattr(row, "done_at"):
+                        row.done_at = None
+                    self._clear_row_block(row)
+                    row.error = (
+                        "服务重启/中断时任务正在执行，结果需到平台核对；"
+                        "任务不会自动重试")
+                    s.add(row)
+                    recovered += 1
+            for job in s.exec(
+                    select(KeywordCollectionJob)
+                    .where(KeywordCollectionJob.status == "running")).all():
+                if job.cancel_requested:
+                    job.status = "canceled"
+                    job.current_step = "已取消"
+                    job.finished_at = now or datetime.utcnow()
+                else:
+                    job.status = "pending"
+                    job.current_step = "服务重启后等待继续"
+                    job.started_at = None
+                    job.finished_at = None
+                s.add(job)
+                recovered += 1
+            if recovered:
+                s.commit()
+        return recovered
+
+    @staticmethod
+    def _mark_write_submit(model, task_id: int, *, channel: str = "browser") -> None:
+        """Durably mark the no-retry boundary before one click or API POST."""
+        if channel not in {"browser", "api"}:
+            raise ValueError("未知的提交通道")
+        with get_session() as s:
+            row = s.get(model, task_id)
+            if row is None:
+                raise RuntimeError("待提交任务已不存在")
+            row.error = _WRITE_SUBMIT_PREFIX + channel
+            s.add(row)
+            s.commit()
+
     async def stop(self):
         self._running = False
         if self._task:
-            self._task.cancel()
+            task = self._task
+            task.cancel()
+            if task is not asyncio.current_task():
+                await asyncio.gather(task, return_exceptions=True)
             self._task = None
+        if self._publish_worker_task:
+            pub_task = self._publish_worker_task
+            pub_task.cancel()
+            if pub_task is not asyncio.current_task():
+                await asyncio.gather(pub_task, return_exceptions=True)
+            self._publish_worker_task = None
+        tasks = list(self._collection_tasks.values())
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        self._collection_tasks.clear()
+        await self.dm_automation.stop()
+
+    def set_dm_event_sink(self, sink) -> None:
+        self._dm_event_sink = sink
+
+    def _publish_dm_events(self, result: dict) -> None:
+        if not callable(self._dm_event_sink):
+            return
+        for event in result.get("events") or []:
+            try:
+                self._dm_event_sink(int(event.get("account_id") or 0), event)
+            except Exception:
+                log.exception("publish XHS DM event failed")
 
     # ── 账号隔离调度 ──
+    @staticmethod
+    def _load_account(account_id):
+        if not account_id:
+            return None
+        with get_session() as s:
+            return s.get(DouyinAccount, account_id)
+
     @asynccontextmanager
-    async def _account_guard(self, account_id, fallback_key: str = ""):
-        """全局并发限 + 每账号串行锁:不同账号可并发(各自独立 profile/代理/指纹),
-        同一账号同一时刻只允许一个浏览器/网络动作。"""
+    async def _operation_guard(self, account_id, kind: OperationKind,
+                               fallback_key: str = "", operation_target=None,
+                               skip_busy: bool = False):
+        """Serialize by global limit, network exit, then account profile."""
+        account = operation_target or self._load_account(account_id)
         key = f"acc:{account_id}" if account_id else (fallback_key or "anon")
         lock = self.browser.lock_for(key)
+        if skip_busy and lock.locked():
+            raise _AccountCheckBusy()
         async with self._active_sem:
-            async with lock:
-                yield
+            async with self.risk.network_guard(account):
+                if skip_busy and lock.locked():
+                    raise _AccountCheckBusy()
+                async with lock:
+                    if account_id and self._load_account(account_id) is None:
+                        raise AccountUnavailableError("绑定账号已删除，操作已停止")
+                    yield account
 
-    def _identity_proxy(self, acc):
-        """由账号行构建 (Identity, proxy)。acc 为空则匿名画像。"""
+    def _fail_missing_account_task(self, model, task_id: int) -> dict:
+        with get_session() as session:
+            row = session.get(model, task_id)
+            if row and row.status in {"pending", "failed"}:
+                row.status = "failed"
+                row.scheduled_at = None
+                self._clear_row_block(row)
+                row.error = "绑定账号已删除，请重新选择账号"
+                session.add(row)
+                session.commit()
+        return {"ok": False, "error": "account_missing"}
+
+    @asynccontextmanager
+    async def operation_guard(self, account_id, kind: OperationKind,
+                              fallback_key: str = "", operation_target=None):
+        """Public unified gate for platform operations owned by API routes."""
+        async with self._operation_guard(
+                account_id, kind, fallback_key, operation_target) as account:
+            yield account
+
+    @asynccontextmanager
+    async def _account_guard(self, account_id, fallback_key: str = ""):
+        """Compatibility wrapper for read call sites not converted yet."""
+        async with self._operation_guard(
+                account_id, OperationKind.READ_LIGHT, fallback_key) as account:
+            yield account
+
+    async def _guarded_read_dict(self, account_id, kind: OperationKind,
+                                 fallback_key: str, operation) -> dict:
+        """Run one read through its budget and persist the logical outcome."""
+        decision = self.risk.preflight(account_id, kind)
+        if not decision.allowed:
+            return {
+                "ok": True,
+                "skipped": True,
+                "reason": decision.reason,
+                "next_allowed_at": (
+                    decision.next_allowed_at.isoformat()
+                    if decision.next_allowed_at else None),
+            }
+        try:
+            async with self._operation_guard(
+                    account_id, kind, fallback_key=fallback_key):
+                decision = self.risk.preflight(account_id, kind)
+                if not decision.allowed:
+                    return {
+                        "ok": True,
+                        "skipped": True,
+                        "reason": decision.reason,
+                        "next_allowed_at": (
+                            decision.next_allowed_at.isoformat()
+                            if decision.next_allowed_at else None),
+                    }
+                result = await operation()
+                error = result.get("error")
+                if account_id:
+                    if result.get("ok") and not result.get("skipped"):
+                        self.risk.record_success(account_id, kind)
+                    elif error:
+                        self.risk.record_failure(
+                            account_id, kind, error)
+                if isinstance(error, BaseException):
+                    result = dict(result)
+                    result["error"] = str(error)
+        except Exception as exc:
+            if account_id:
+                self.risk.record_failure(account_id, kind, exc)
+            raise
+        return result
+
+    async def guarded_read_pair(self, account_id, kind: OperationKind,
+                                fallback_key: str, operation, *, empty_result,
+                                allow_invalid_probe: bool = False,
+                                interactive_read: bool = False):
+        """Budget a direct read returning ``(payload, error)``."""
+        decision = self.risk.preflight(
+            account_id, kind,
+            allow_invalid_probe=allow_invalid_probe,
+            interactive_read=interactive_read)
+        if not decision.allowed:
+            return empty_result, f"risk_deferred:{decision.reason}"
+        try:
+            async with self._operation_guard(
+                    account_id, kind, fallback_key=fallback_key):
+                decision = self.risk.preflight(
+                    account_id, kind,
+                    allow_invalid_probe=allow_invalid_probe,
+                    interactive_read=interactive_read)
+                if not decision.allowed:
+                    return empty_result, f"risk_deferred:{decision.reason}"
+                payload, error = await operation()
+                if account_id:
+                    if not error or error == "empty":
+                        self.risk.record_success(account_id, kind)
+                    else:
+                        self.risk.record_failure(account_id, kind, error)
+                if isinstance(error, BaseException):
+                    error = str(error)
+        except Exception as exc:
+            if account_id:
+                self.risk.record_failure(account_id, kind, exc)
+            return empty_result, repr(exc)
+        return payload, error
+
+    async def guarded_interactive_read_pair(
+            self, account_id, kind: OperationKind, fallback_key: str,
+            operation, *, empty_result):
+        """Keep adjacent UI reads responsive, but honor every hard risk hold."""
+        return await self.guarded_read_pair(
+            account_id, kind, fallback_key, operation,
+            empty_result=empty_result, interactive_read=True)
+
+    def _anon_identity_proxy(self, platform: str = "", *, session=None):
+        """为未绑定账号的匿名公开抓取分配代理池出口与平台匹配的临时浏览器身份。"""
+        proxy = ""
+        try:
+            if session is not None:
+                proxy = pick_ephemeral_proxy(session, self.cfg, platform=platform)
+            else:
+                with get_session() as s:
+                    proxy = pick_ephemeral_proxy(s, self.cfg, platform=platform)
+        except Exception:
+            proxy = ""
+        anon_fn = getattr(self.browser, "anon_identity", None)
+        if not callable(anon_fn):
+            return None, proxy
+        try:
+            return anon_fn(proxy=proxy, platform=platform), proxy
+        except TypeError:
+            return anon_fn(), proxy
+
+    def _identity_proxy(self, acc, *, platform: str = "", session=None):
+        """由账号行构建 (Identity, proxy)。acc 为空则分配池代理匿名画像。"""
         if acc:
-            ident = self.browser.identity_for(acc)
+            ident_fn = getattr(self.browser, "identity_for", None)
+            ident = ident_fn(acc) if callable(ident_fn) else None
             return ident, (acc.proxy or "")
-        return self.browser.anon_identity(), ""
+        return self._anon_identity_proxy(platform, session=session)
 
     def _dl_proxy(self, proxy: str) -> str:
         """媒体下载实际使用的代理(受 route_download_via_proxy 开关控制)。"""
         return proxy if self.cfg.engine.route_download_via_proxy else ""
 
+    def _proxy_bad(self, acc) -> bool:
+        if not acc or not acc.proxy:
+            return False
+        if acc.proxy_status in {"bad", "auth_error", "blocked", "disabled"}:
+            return True
+        try:
+            with get_session() as s:
+                pool_row = resolve_pool_proxy_row(s, acc.proxy)
+                if pool_row is not None and (
+                    not pool_row.enabled
+                    or pool_row.status in {"bad", "auth_error", "blocked", "disabled"}
+                ):
+                    return True
+        except Exception:
+            pass
+        return False
+
+    def _native_write_environment_error(
+            self, acc, *, headed: bool = True,
+            browser_mode: bool = True) -> str:
+        """Run the BrowserManager's native-only hard gate when supported."""
+        checker = getattr(self.browser, "native_write_gate_error", None)
+        if not callable(checker) or acc is None:
+            return ""
+        return str(checker(
+            acc, headed=headed, browser_mode=browser_mode) or "")
+
     @staticmethod
-    def _proxy_bad(acc) -> bool:
-        return bool(acc and acc.proxy and acc.proxy_status == "bad")
+    def _blocked_signal(reason: str) -> str:
+        text = str(reason or "")
+        if "登录态" in text or "重新登录" in text:
+            return "auth_required"
+        if "代理" in text or "出口" in text:
+            return "proxy_unavailable"
+        if "非活跃时段" in text:
+            return "quiet_hours"
+        if "额度" in text or "上限" in text:
+            return "quota"
+        if "最小间隔" in text or "尚未达到" in text:
+            return "operation_gap"
+        if "渐进恢复" in text or "轻量状态探测" in text:
+            return "probe_only"
+        if "冷却" in text or "风控" in text or "验证" in text:
+            return "cooldown"
+        return "deferred"
+
+    @staticmethod
+    def _blocked_operation(row) -> str:
+        if isinstance(row, PublishTask):
+            return OperationKind.PUBLISH.value
+        if isinstance(row, CommentTask):
+            return OperationKind.COMMENT.value
+        if isinstance(row, AccountActionTask):
+            return (OperationKind.DM.value if row.action == "send_dm"
+                    else OperationKind.SOCIAL.value)
+        if isinstance(row, KeywordCollectionJob):
+            return OperationKind.READ_HEAVY.value
+        return ""
+
+    @classmethod
+    def _defer_row(cls, row, reason: str, next_at: datetime | None = None,
+                   fallback_seconds: int = 300, signal: str = "") -> None:
+        now = datetime.utcnow()
+        proposed = next_at or (now + timedelta(seconds=max(1, fallback_seconds)))
+        # User scheduling and policy deferral are independent deadlines.
+        # Never replace an appointment with a retry/cooldown timestamp.
+        row.status = "pending"
+        row.error = str(reason or "平台操作已延后").strip()[:500]
+        if hasattr(row, "blocked_reason"):
+            row.blocked_reason = row.error
+            row.blocked_signal = signal or cls._blocked_signal(row.error)
+            row.blocked_operation = cls._blocked_operation(row)
+            row.blocked_at = now
+            row.next_allowed_at = max(row.next_allowed_at or proposed, proposed)
+
+    @staticmethod
+    def _task_due(row, now: datetime) -> bool:
+        return all(value is None or value <= now for value in (
+            row.scheduled_at, row.next_allowed_at))
+
+    @staticmethod
+    def _task_deferral(row) -> dict | None:
+        if row.next_allowed_at and row.next_allowed_at > datetime.utcnow():
+            return {"ok": False, "deferred": True,
+                    "error": row.blocked_reason or row.error or "任务仍在等待执行间隔",
+                    "next_allowed_at": row.next_allowed_at.isoformat() + "Z"}
+        return None
+
+    @staticmethod
+    def _clear_row_block(row) -> None:
+        for name, value in (
+                ("blocked_reason", ""), ("blocked_signal", ""),
+                ("blocked_operation", ""), ("blocked_at", None),
+                ("next_allowed_at", None)):
+            if hasattr(row, name):
+                setattr(row, name, value)
+
+    def _xhs_comment_write_mode(self) -> str:
+        """Return the explicitly selected XHS comment write mode.
+
+        Browser page writes are the default. Direct signed comment POSTs stay
+        opt-in, while ``manual`` keeps the existing draft-only workflow.
+        """
+        mode = str(getattr(self.cfg.engine, "xhs_comment_write_mode", "browser")
+                   or "browser").strip().lower()
+        return mode if mode in {"browser", "api", "manual"} else "browser"
+
+    def _xhs_publish_mode(self) -> str:
+        """Use visible page publishing unless API compatibility is explicit."""
+        mode = str(getattr(self.cfg.engine, "xhs_publish_mode", "browser")
+                   or "browser").strip().lower()
+        return mode if mode in {"browser", "api"} else "browser"
+
+    def _rednote_publish_mode(self) -> str:
+        """Use creator RPA unless experimental pure-API Rednote publishing is explicit."""
+        mode = str(getattr(self.cfg.engine, "rednote_publish_mode", "browser")
+                   or "browser").strip().lower()
+        return mode if mode in {"browser", "api"} else "browser"
+
+    def _douyin_write_mode(self) -> str:
+        """Return the selected Douyin write transport.
+
+        ``cli`` uses the official ``douyin-open-cli`` for supported comment
+        writes without opening a browser.  ``hybrid`` prefers official CLI /
+        API only for positively rejected responses.  A timeout or
+        malformed/empty successful response is non-idempotent and therefore
+        becomes an uncertain task instead of being submitted again.
+        """
+        mode = str(getattr(self.cfg.engine, "douyin_write_mode", "browser")
+                   or "browser").strip().lower()
+        return mode if mode in {"browser", "api", "hybrid", "cli"} else "browser"
+
+    def _write_pause_error(self, account_id) -> str:
+        """Return a persisted account write pause, clearing an expired one."""
+        if not self.risk.policy.enabled or not self.risk._cooldown_active():
+            return ""
+        if not account_id:
+            return ""
+        now = datetime.utcnow()
+        with get_session() as s:
+            acc = s.get(DouyinAccount, account_id)
+            if not acc:
+                return ""
+            until = acc.write_paused_until
+            if until and until > now:
+                reason = (acc.write_pause_reason or "平台拒绝写操作").strip()
+                return f"账号写操作已暂停至 {until.isoformat(timespec='seconds')}: {reason[:120]}"
+            if until:
+                acc.write_paused_until = None
+                acc.write_pause_reason = ""
+                s.add(acc)
+                s.commit()
+        return ""
+
+    def _prune_risk_events_if_due(self, now: datetime | None = None) -> int:
+        """Prune retained risk events once for each attempted UTC day."""
+        now = now or datetime.utcnow()
+        prune_day = now.date()
+        if self._last_risk_prune_day is not None \
+                and prune_day <= self._last_risk_prune_day:
+            return 0
+        self._last_risk_prune_day = prune_day
+        try:
+            return self.risk.prune_events(now=now)
+        except Exception:
+            log.exception("risk event pruning failed for %s", prune_day.isoformat())
+            return 0
+
+    async def _collect_idle_browser_sessions(self, now: float | None = None) -> int:
+        """Reuse the main scheduler to close idle resident browser sessions."""
+        collector = getattr(self.browser, "collect_idle_sessions", None)
+        if not callable(collector):
+            collector = getattr(self.browser, "collect_idle_cdp", None)
+        if not callable(collector):
+            return 0
+        try:
+            return int(await collector(now=now))
+        except Exception:
+            log.exception("idle browser session collection failed")
+            return 0
+
+    def _monitor_poll_seconds(self) -> int:
+        """有启用的秒级监控时细化调度，不改变任务周期和账号限速。"""
+        with get_session() as session:
+            for model in (MonitorTarget, CommentWatch, DanmakuWatch):
+                query = select(model.id).where(
+                    model.enabled == True,  # noqa: E712
+                    model.interval_seconds > 0,
+                    model.interval_seconds % 60 != 0).limit(1)
+                if session.exec(query).first() is not None:
+                    return 1
+            if self.cfg.engine.scan_interval_seconds > 0 and self.cfg.engine.scan_interval_seconds % 60:
+                inherited = select(DanmakuWatch.id).where(
+                    DanmakuWatch.enabled == True,  # noqa: E712
+                    DanmakuWatch.interval_seconds == 0).limit(1)
+                if session.exec(inherited).first() is not None:
+                    return 1
+        return 15
 
     async def _loop(self):
+        next_maintenance_at = 0.0
         while self._running:
+            poll_seconds = 15
+            self._last_loop_tick_at = datetime.utcnow()
+            self._loop_tick_count += 1
             try:
+                maintenance_due = time.monotonic() >= next_maintenance_at
+                if maintenance_due:
+                    # 秒级读取不连带加速重试、保活或写操作队列；异常也保留等待。
+                    next_maintenance_at = time.monotonic() + 15
+                    self._prune_risk_events_if_due(datetime.utcnow())
+                    await self._collect_idle_browser_sessions(time.time())
                 await self._scan_once()
                 await self._scan_comment_watches()
-                await self._retry_failed()
-                await self._check_accounts()
-                await self._check_work_health()
-                await self._process_publish()
-                await self._process_comment_rules()
-                await self._process_comment_tasks()
-                await self._process_action_tasks()
+                await self._scan_danmaku_watches()
+                if maintenance_due:
+                    await self._retry_failed()
+                    await self._process_risk_recovery()
+                    await self._check_accounts()
+                    await self._check_work_health()
+                    await self._process_xhs_dm_automation()
+                    await self._process_publish()
+                    await self._process_comment_rules()
+                    await self._process_comment_tasks()
+                    await self._process_action_tasks()
+                    await self._process_collection_jobs()
+                    next_maintenance_at = time.monotonic() + 15
+                poll_seconds = self._monitor_poll_seconds()
             except Exception as e:
                 log.exception("scan loop error: %s", e)
-            await asyncio.sleep(15)
+            await asyncio.sleep(poll_seconds)
 
-    def _stamp_active(self, account_id) -> None:
-        """记录账号「刚被成功摸活」的时刻。任何一次成功的网络/浏览器动作都算活跃,
-        闲置保活据此跳过近期已活跃的账号,避免重复请求、减少风控暴露面。"""
-        if not account_id:
-            return
-        with get_session() as s:
-            a = s.get(DouyinAccount, account_id)
-            if a:
-                a.last_active_at = datetime.utcnow()
-                s.add(a); s.commit()
+    async def poll_xhs_dm_now(self, account_id: int, *, trigger: str = "manual") -> dict:
+        with get_session() as session:
+            account = session.get(DouyinAccount, account_id)
+            if not account or account.platform != "xhs":
+                return {"ok": False, "error": "小红书账号不存在"}
 
-    def _keepalive_due(self, last_active_at) -> bool:
-        """闲置判定:从未活跃、或距上次活跃超过 idle_keepalive_hours(带 ±jitter 错峰)才需保活。
-        idle_keepalive_hours<=0 时退回旧行为(每轮都摸)。"""
-        hours = self.cfg.engine.idle_keepalive_hours
-        if hours <= 0 or last_active_at is None:
-            return True
-        jitter = max(0.0, self.cfg.engine.scan_jitter)
-        factor = 1.0 + random.uniform(-jitter, jitter) if jitter else 1.0
-        return (datetime.utcnow() - last_active_at).total_seconds() >= hours * 3600 * factor
+        lock = self._dm_poll_locks.setdefault(account_id, asyncio.Lock())
+        async with lock:
+            async def operation():
+                result = await self.dm_automation.poll(account, trigger=trigger)
+                return result, str(result.get("error") or "")
 
-    async def _verify_proxy_region(self, account_id, proxy: str, timezone_id: str) -> None:
-        """探测代理出口国家,与账号时区期望不一致时告警(best-effort,只记日志)。
-        同一账号+代理只探测一次(缓存),失败静默 —— IP 在境外却时区东八区是强关联信号。"""
-        if not self.cfg.engine.verify_proxy_region or not proxy:
-            return
-        if self._geo_checked.get(account_id) == proxy:
-            return
-        self._geo_checked[account_id] = proxy
-        expected = _TZ_COUNTRY.get(timezone_id or "")
-        if not expected:
-            return
-        geo = await probe_ip_region(proxy)
-        if not geo:
-            return
-        # 把代理出口的真实经纬度写回账号 —— geolocation 伪造坐标据此对齐真实出口地,
-        # 避免 navigator.geolocation(城市池兜底)与代理 IP 归属地对不上。
-        lat, lon = geo.get("lat") or 0.0, geo.get("lon") or 0.0
-        if lat and lon:
-            try:
-                with get_session() as s:
-                    acc = s.get(DouyinAccount, account_id)
-                    if acc and (round(acc.geo_lat, 3) != round(lat, 3)
-                                or round(acc.geo_lon, 3) != round(lon, 3)):
-                        acc.geo_lat, acc.geo_lon = lat, lon
-                        s.add(acc)
-                        s.commit()
-            except Exception:
-                pass
-        if not geo.get("country"):
-            return
-        if geo["country"] != expected:
-            log.warning("账号 %s 代理出口国家 %s 与时区 %s(期望 %s)不一致,IP=%s"
-                        " —— 关联/风控风险,建议换地区一致的长效代理或改账号时区",
-                        account_id, geo["country"], timezone_id, expected, geo.get("ip"))
+            if trigger in {"push", "reconnect"}:
+                # Passive pushes justify one compact read, not bypassing a
+                # challenge, network backoff, cooldown or session rest.
+                result, error = await self.guarded_interactive_read_pair(
+                    account_id, OperationKind.READ_LIGHT,
+                    f"xhs-dm-{trigger}:{account_id}", operation, empty_result={})
+            else:
+                result, error = await self.guarded_read_pair(
+                    account_id, OperationKind.READ_HEAVY, f"xhs-dm:{account_id}",
+                    operation, empty_result={})
+        if trigger != "push":
+            self.dm_automation.postpone(account_id)
+        if error.startswith("risk_deferred:"):
+            return {"ok": True, "skipped": True,
+                    "reason": error.split(":", 1)[-1]}
+        if error and not result:
+            return {"ok": False, "error": error}
+        self._publish_dm_events(result)
+        return result
 
-    # ── 账号登录态体检 + 闲置保活 ──
-    async def _check_accounts(self):
-        interval = self.cfg.engine.account_check_interval_seconds
-        if interval <= 0:
+    async def _on_xhs_dm_wake(self, account_id: int, reason: str) -> None:
+        result = await self.poll_xhs_dm_now(account_id, trigger=reason)
+        if not result.get("ok"):
+            log.warning("XHS DM %s wake failed for account %s: %s",
+                        reason, account_id, result.get("error"))
+
+    async def _process_xhs_dm_automation(self) -> None:
+        from app.services.login_sessions import has_active_open_browser
+
+        enabled = bool(self.cfg.engine.xhs_dm_monitor_enabled
+                       or self.cfg.engine.xhs_dm_auto_reply_enabled)
+        if not enabled:
             return
-        if time.time() - self._last_acct_check < interval:
-            return
-        self._last_acct_check = time.time()
-        with get_session() as s:
-            accs = []
-            for a in s.exec(select(DouyinAccount)).all():
-                if not (a.storage_state or a.creator_storage_state):
-                    continue
-                if a.status == "invalid":
-                    continue                       # 已失效:摸也救不活,等用户重登,别白发请求
-                if not self._keepalive_due(a.last_active_at):
-                    continue                       # 近期已被监控/发布/上轮保活摸过,跳过
-                accs.append((a.id, a.platform, a.storage_state, a.creator_storage_state,
-                             a.proxy or "", self.browser.identity_for(a)))
-        for aid, platform, state, creator_state, proxy, identity in accs:
-            await self._verify_proxy_region(aid, proxy, identity.timezone_id)
-            try:
-                async with self._account_guard(aid):
-                    if platform == "xhs" and creator_state:
-                        # 创作者号:用创作平台接口校验(www 的 user/me 对创作态会误判)
-                        chk = await creator_check(creator_state, proxy=proxy)
-                        if chk is None:
-                            continue                 # 不确定,保持原状态
-                        u, err = ({"ok": 1}, "") if chk else ({}, "logged_out")
-                    elif platform == "xhs":
-                        client = self._xhs_client(state, proxy)
-                        if client is None:
-                            u, err = {}, "logged_out"
-                        else:
-                            try:
-                                d = await client.self_info()
-                                u, err = (d, "") if (d and not d.get("guest")) else ({}, "logged_out")
-                            except XhsApiError:
-                                u, err = {}, "logged_out"
-                    elif platform == "kuaishou":
-                        u, err = await fetch_ks_self_profile(self.browser, identity)
-                    elif platform == "shipinhao":
-                        u, err = await fetch_channels_self_profile(self.browser, identity)
-                    else:
-                        u, err = await fetch_self_profile(self.browser, identity)
-            except Exception:
+        with get_session() as session:
+            accounts = session.exec(select(DouyinAccount).where(
+                DouyinAccount.platform == "xhs",
+                DouyinAccount.status == "active",
+            ).order_by(DouyinAccount.last_active_at.asc())).all()
+        for account in accounts:
+            account_id = int(account.id or 0)
+            if not account_id:
                 continue
-            with get_session() as s:
-                a = s.get(DouyinAccount, aid)
-                if not a:
-                    continue
-                if u:
-                    if platform == "xhs":
-                        p = parse_xhs_self_user(u)
-                    elif platform == "kuaishou":
-                        p = parse_ks_self_user(u)
-                    elif platform == "shipinhao":
-                        p = parse_channels_self_user(u)
-                    else:
-                        p = parse_self_user(u)
-                    a.status = "active"
-                    a.last_active_at = datetime.utcnow()   # 保活成功:重置闲置计时
-                    if p.get("nickname"):
-                        a.nickname = p["nickname"]
-                    a.sec_uid = p.get("sec_uid") or a.sec_uid
-                    a.douyin_id = p.get("douyin_id") or a.douyin_id
-                    a.avatar = p.get("avatar") or a.avatar
-                    a.follower_count = p.get("follower_count") or a.follower_count
-                    a.aweme_count = p.get("aweme_count") or a.aweme_count
-                    got_profile = True
-                elif err == "logged_out":
-                    a.status = "invalid"
-                    log.warning("账号 %s(%s)登录态失效", aid, a.nickname)
-                    got_profile = False
-                else:
-                    got_profile = False
-                s.add(a); s.commit()
-            # 体检成功即记一条粉丝/作品数快照(B4 趋势;不依赖作品健康开关也能出粉丝曲线)
-            if got_profile and self.cfg.engine.work_health_stat_snapshots:
+            if await has_active_open_browser(account_id) or self.browser.lock_for(f"acc:{account_id}").locked():
+                continue
+            # A creator-center-only login has publishing cookies but no
+            # consumer-web session.  Opening /chat for such a row can only show
+            # the login dialog, and the 15-second scheduler used to keep trying
+            # forever.  Leave it available for publishing, but do not bootstrap
+            # a DM browser for it until the normal XHS login has been completed.
+            if not (str(account.storage_state or "").strip()
+                    or str(account.cookie or "").strip()):
+                continue
+            # poll() attaches the observer inside the unified account/risk
+            # guard. Never open a page here before its periodic deadline.
+            if not self.dm_automation.due(account_id):
+                continue
+            await self.poll_xhs_dm_now(account_id, trigger="scheduled")
+            # Stagger accounts across engine ticks instead of synchronized polling.
+            break
+
+    def _collection_concurrency(self) -> int:
+        return max(1, min(8, int(getattr(self.cfg.engine, "collection_concurrency", 2) or 2)))
+
+    @staticmethod
+    def _collection_title(job: KeywordCollectionJob) -> str:
+        if job.source_type == "keyword":
+            try:
+                kws = json.loads(job.keywords or "[]")
+                if isinstance(kws, list) and kws:
+                    text = "、".join(str(x).strip() for x in kws[:3] if str(x).strip())
+                    if len(kws) > 3:
+                        text += f" 等 {len(kws)} 词"
+                    if text:
+                        return text
+            except (TypeError, ValueError):
+                pass
+        return str(job.source_name or job.source_type or f"采集任务 #{job.id}")[:120]
+
+    def _sync_collection_hub(
+        self,
+        job: KeywordCollectionJob,
+        *,
+        status: str | None = None,
+        step: str | None = None,
+        error: str = "",
+        next_allowed_at: datetime | None = None,
+        immediate: bool = False,
+    ) -> None:
+        raw_status = str(status or job.status or "pending").lower()
+        manual_review = (
+            str(job.blocked_signal or "") == "manual_review_required"
+            or bool(
+                job.blocked_reason
+                and self.risk._needs_manual_review(
+                    job.blocked_reason, job.blocked_signal or ""
+                )
+            )
+        )
+        if raw_status == "running":
+            hub_status = "running"
+        elif raw_status in {"done", "partial"}:
+            hub_status = "completed"
+        elif raw_status == "failed":
+            hub_status = "failed"
+        elif raw_status == "canceled":
+            hub_status = "canceled"
+        elif raw_status == "blocked" or (raw_status == "pending" and (job.blocked_reason or next_allowed_at or job.next_allowed_at)):
+            hub_status = "waiting_user" if manual_review else "blocked"
+        else:
+            hub_status = "queued"
+
+        kw_total = max(
+            1,
+            len(json.loads(job.keywords or "[]")) if job.source_type == "keyword" and job.keywords else 1,
+        )
+        kw_done = min(kw_total, max(0, int(job.processed_keyword_count or 0)))
+        it_total = max(0, int(job.current_item_total or 0))
+        it_idx = min(it_total, max(0, int(job.current_item_index or 0)))
+        if hub_status == "completed":
+            determinate = True
+            pct: float | None = 100.0
+        elif it_total > 0 or kw_done > 0:
+            determinate = True
+            frac = (0.15 + 0.85 * (it_idx / it_total)) if (it_total and kw_done < kw_total) else 0.0
+            pct = round(min(99.5, (kw_done + frac) * 100.0 / kw_total), 1)
+        else:
+            determinate = False
+            pct = None
+
+        action_req = None
+        if manual_review and job.account_id:
+            action_req = {
+                "kind": "open_browser",
+                "label": "打开验证页",
+                "account_id": int(job.account_id),
+            }
+        eff_next = next_allowed_at or job.next_allowed_at
+        detail = f"已采 {int(job.content_count or 0)} 作品 / {int(job.comment_count or 0)} 评论"
+        if job.current_keyword:
+            detail = f"当前：{job.current_keyword} · {detail}"
+        progress_hub.upsert(
+            f"collection:{job.id}",
+            immediate=immediate or hub_status in {"completed", "failed", "canceled", "waiting_user", "blocked"},
+            category="collection",
+            title=self._collection_title(job),
+            platform=str(job.platform or ""),
+            account_id=job.account_id,
+            source_tab="collections",
+            status=hub_status,
+            phase=hub_status,
+            phase_label=str(step or job.current_step or "等待执行"),
+            detail=detail,
+            error=str(error or (job.error.splitlines()[-1] if job.error else "") or "")[:400],
+            determinate=determinate,
+            percent=pct,
+            current=it_idx if it_total else kw_done,
+            total=it_total if it_total else kw_total,
+            unit="items",
+            next_allowed_at=(eff_next.isoformat() + "Z") if eff_next else None,
+            cancelable=hub_status in {"queued", "running", "blocked", "waiting_user"},
+            action_required=action_req,
+            metrics={
+                "content_count": int(job.content_count or 0),
+                "comment_count": int(job.comment_count or 0),
+                "error_count": int(job.error_count or 0),
+                "processed_keyword_count": kw_done,
+                "total_keyword_count": kw_total,
+                "current_item_index": it_idx,
+                "current_item_total": it_total,
+            },
+            extra={"job_id": job.id, "current_keyword": job.current_keyword or ""},
+        )
+
+    def enqueue_collection_job(self, job_id: int) -> bool:
+        """立即把关键词任务交给后台执行；允许按 collection_concurrency 并发执行不同账号任务。"""
+        if job_id in self._collection_tasks:
+            return False
+        limit = self._collection_concurrency()
+        if len(self._collection_tasks) >= limit:
+            return False
+        progress_hub.register_cancel(
+            f"collection:{job_id}",
+            lambda jid=job_id: self.cancel_collection_job(jid),
+        )
+        task = asyncio.create_task(self.run_collection_job(job_id))
+        self._collection_tasks[job_id] = task
+
+        def done(completed: asyncio.Task, jid: int = job_id):
+            self._collection_tasks.pop(jid, None)
+            try:
+                completed.exception()
+            except (asyncio.CancelledError, Exception):
+                pass
+            if self._running and len(self._collection_tasks) < self._collection_concurrency():
                 try:
-                    self._write_stat_snapshot(aid, platform, [])
-                except Exception:
+                    asyncio.create_task(self._process_collection_jobs())
+                except RuntimeError:
                     pass
 
-    # ── 本账号作品健康监控(B5)+ 数据快照(B4)──
-    async def _check_work_health(self):
-        """定期同步本账号作品,检测「持续0播 / 违规下架」并推送;顺带写每日数据快照。
-        默认关闭(work_health_enabled)。较重(每账号开一次浏览器抓自己作品),故独立节流。"""
-        if not self.cfg.engine.work_health_enabled:
-            return
-        now = time.time()
-        if now - getattr(self, "_last_work_health", 0.0) < \
-                self.cfg.engine.work_health_interval_seconds:
-            return
-        self._last_work_health = now
-        with get_session() as s:
-            accs = [(a.id, a.platform, a.sec_uid or "", self.browser.identity_for(a))
-                    for a in s.exec(select(DouyinAccount)).all()
-                    if a.status != "invalid" and (a.storage_state or a.creator_storage_state)]
-        for aid, platform, uid, identity in accs:
-            try:
-                async with self._account_guard(aid):
-                    items, err = await fetch_account_works(self.browser, identity,
-                                                           platform, uid)
-            except Exception as e:
-                log.warning("作品健康:账号 %s 抓取失败 %s", aid, e)
-                continue
-            if not items:
-                continue
-            self._stamp_active(aid)
-            try:
-                await self._eval_work_health(aid, platform, items)
-            except Exception as e:
-                log.warning("作品健康:账号 %s 评估失败 %s", aid, e)
-
-    # 视为「异常/受限」的状态关键词(命中即告警)
-    _BAD_STATUS = ("违规", "删除", "下架", "不适宜", "限流", "私密", "仅自己", "审核不")
-
-    async def _eval_work_health(self, account_id, platform, items):
-        """upsert 本账号作品 + 判定 0播/违规告警 + 写数据快照。"""
-        now = datetime.utcnow()
-        zero_hours = self.cfg.engine.work_health_zero_play_hours
-        cutoff = time.time() - self.cfg.engine.work_health_recent_days * 86400
-        # 该平台是否真的暴露播放量:有任一作品 play>0 才启用「0播」判定,避免对不报播放量的
-        # 平台(web 抖音等)误报。
-        play_reliable = any((w.get("play_count") or 0) > 0 for w in items)
-        alerts = []
-        with get_session() as s:
-            acc = s.get(DouyinAccount, account_id)
-            nick = (acc.nickname if acc else "") or f"账号{account_id}"
-            for w in items:
-                rec = s.exec(select(AccountWork).where(
-                    AccountWork.account_id == account_id,
-                    AccountWork.item_id == w["item_id"])).first()
-                if rec:
-                    for k, v in w.items():
-                        setattr(rec, k, v)
-                    rec.fetched_at = now
-                else:
-                    rec = AccountWork(platform=platform, account_id=account_id,
-                                      fetched_at=now, **w)
-                    s.add(rec); s.flush()
-                ct = rec.create_time or 0
-                if ct and ct < cutoff:
-                    s.add(rec); continue          # 太老,不体检
-                title = (rec.desc or rec.item_id or "")[:20]
-                st = rec.status or ""
-                if st and any(k in st for k in self._BAD_STATUS) and rec.status_alerted != st:
-                    alerts.append(("⚠️ 视频号/作品状态异常" if platform == "shipinhao"
-                                   else "⚠️ 作品状态异常",
-                                   f"{nick}:「{title}」当前状态「{st}」"))
-                    rec.status_alerted = st
-                if play_reliable and ct:
-                    age_h = (time.time() - ct) / 3600
-                    if (age_h >= zero_hours and (rec.play_count or 0) == 0
-                            and not rec.zero_play_alerted):
-                        alerts.append(("⚠️ 作品持续0播",
-                                       f"{nick}:「{title}」发布 {age_h:.0f} 小时仍 0 播放,疑似限流"))
-                        rec.zero_play_alerted = True
-                s.add(rec)
-            s.commit()
-        if self.cfg.engine.work_health_stat_snapshots:
-            self._write_stat_snapshot(account_id, platform, items)
-        if alerts:
-            try:
-                with get_session() as s:
-                    chans = s.exec(select(NotificationChannel)
-                                   .where(NotificationChannel.enabled == True)).all()  # noqa: E712
-                    channels = [{"type": c.type, "config": _loads(c.config)} for c in chans]
-                for title, body in alerts:
-                    if channels:
-                        await notify_all(channels, title, body)
-                    log.info("作品健康告警: %s | %s", title, body)
-            except Exception:
-                pass
-
-    def _write_stat_snapshot(self, account_id, platform, items):
-        """每账号每天一行数据快照(粉丝/作品/互动合计),供「数据」趋势视图。"""
-        day = (datetime.utcnow() + timedelta(hours=8)).strftime("%Y-%m-%d")  # 东八区日期
-        with get_session() as s:
-            acc = s.get(DouyinAccount, account_id)
-            snap = s.exec(select(AccountStatSnapshot).where(
-                AccountStatSnapshot.account_id == account_id,
-                AccountStatSnapshot.date == day)).first()
-            if not snap:
-                snap = AccountStatSnapshot(platform=platform, account_id=account_id, date=day)
-            snap.follower_count = (acc.follower_count if acc else 0) or snap.follower_count
-            snap.aweme_count = (acc.aweme_count if acc else 0) or snap.aweme_count or len(items)
-            # 只有带作品列表(作品健康那趟)才更新互动合计;粉丝-only 快照不清零已有合计
-            if items:
-                snap.total_like = sum((w.get("like_count") or 0) for w in items)
-                snap.total_comment = sum((w.get("comment_count") or 0) for w in items)
-                snap.total_play = sum((w.get("play_count") or 0) for w in items)
-            s.add(snap); s.commit()
-
-    def _due(self, last_scan_at, interval_seconds) -> bool:
-        """到点判断,叠加 ±jitter 随机,避免所有目标整点齐发(机器矩阵特征)。"""
-        if last_scan_at is None:
-            return True
-        jitter = max(0.0, self.cfg.engine.scan_jitter)
-        factor = 1.0 + random.uniform(-jitter, jitter) if jitter else 1.0
-        return (datetime.utcnow() - last_scan_at).total_seconds() >= interval_seconds * factor
-
-    async def _scan_once(self):
-        due = []
-        with get_session() as s:
-            targets = s.exec(select(MonitorTarget).where(MonitorTarget.enabled == True)).all()  # noqa: E712
-            for t in targets:
-                if self._due(t.last_scan_at, t.interval_seconds):
-                    due.append(t.id)
-        if due:
-            await asyncio.gather(*(self.scan_target(tid) for tid in due))
-
-    async def scan_target(self, target_id: int) -> dict:
-        if target_id in self._inflight:
-            return {"ok": True, "new": 0, "skipped": "正在抓取中"}
-        self._inflight.add(target_id)
-        try:
-            with get_session() as s:
-                t = s.get(MonitorTarget, target_id)
-                account_id = t.account_id if t else None
-            async with self._account_guard(account_id, fallback_key=f"tgt:{target_id}"):
-                res = await self._scan_target_locked(target_id)
-            # 用该账号成功抓取过=登录态被有效使用,顺带续期,免得再被闲置保活重复摸
-            if account_id and res.get("ok"):
-                self._stamp_active(account_id)
-            return res
-        finally:
-            self._inflight.discard(target_id)
-
-    async def _scan_target_locked(self, target_id: int) -> dict:
-        with get_session() as s:
-            t0 = s.get(MonitorTarget, target_id)
-            if not t0:
-                return {"ok": False, "error": "target not found"}
-            platform = t0.platform
-        if platform == "xhs":
-            return await self._scan_xhs_target_locked(target_id)
-        if platform == "kuaishou":
-            return await self._scan_ks_target_locked(target_id)
-        with get_session() as s:
-            target = s.get(MonitorTarget, target_id)
-            if not target:
-                return {"ok": False, "error": "target not found"}
-            first_scan = target.last_scan_at is None   # 首扫建立时间基线，可按目标配置回填历史
-            if not target.account_id:
-                return self._mark_target_skip(
-                    target_id, "抖音作品监控必须绑定已登录账号,匿名主页可能返回陈旧或残缺作品")
-            acc = s.get(DouyinAccount, target.account_id)
-            if not acc or acc.platform != "douyin" or acc.status != "active":
-                return self._mark_target_skip(
-                    target_id, "绑定的抖音账号不存在或登录态已失效,请重新绑定/登录")
-            if self._proxy_bad(acc):
-                return self._mark_target_skip(
-                    target_id, "账号代理标记为不可用(proxy bad),已跳过以免暴露真实 IP")
-            identity, proxy = self._identity_proxy(acc)
-            # 只取 aweme_id 列,避免把整行作品都加载进内存
-            known = set(s.exec(
-                select(ContentRecord.aweme_id)
-                .where(ContentRecord.target_id == target_id)).all())
-            known_create_times = list(s.exec(
-                select(ContentRecord.create_time)
-                .where(ContentRecord.target_id == target_id)).all())
-            sec_uid = target.sec_uid
-            # 有效下载目录:目标自定义 > 全局默认 > 配置兜底
-            base_dir = target.download_dir or get_setting(
-                "download_dir", self.cfg.engine.media_dir)
-            # 有效画质:目标自定义 > 全局默认 > highest
-            quality = target.video_quality or get_setting("video_quality", "highest")
-            monitor_since = int(target.created_at.timestamp())
-            scan_since = _douyin_scan_since(monitor_since, known_create_times)
-            backfill_count = target.initial_backfill_count
-            auto_download = target.download_enabled
-            media_filter = target.media_filter or "all"
-
-        items, author, error = await fetch_videos(
-            self.browser, identity, sec_uid, known,
-            block_media=self.cfg.engine.block_media_resources,
-            # 默认只监控订阅后的作品；显式首次回填时允许继续向历史翻页。
-            stop_before=(0 if first_scan and backfill_count != 0 else scan_since))
-
-        new_records = []
-        selected = _select_douyin_awemes(
-            items, quality, first_scan, scan_since, backfill_count)
-        for aw in selected:
-            should_download = auto_download and (
-                media_filter == "all" or aw.media_type == media_filter)
-            media_json = json.dumps([{"url": m.url, "kind": m.kind, "ext": m.ext,
-                                      "index": m.index} for m in aw.medias])
-            rec = ContentRecord(
-                target_id=target_id, aweme_id=aw.aweme_id, desc=aw.desc,
-                media_type=aw.media_type, quality=aw.quality_label,
-                create_time=aw.create_time, cover_url=aw.cover or "",
-                like_count=aw.like_count, comment_count=aw.comment_count,
-                duration=aw.duration, media_json=media_json,
-                download_status="pending" if should_download else "skipped",
-            )
-            new_records.append((rec, aw, should_download))
-
-        target_name = ""
-        with get_session() as s:
-            for rec, _, _ in new_records:
-                s.add(rec)
-            t = s.get(MonitorTarget, target_id)
-            if t:
-                t.last_scan_at = datetime.utcnow()
-                t.last_error = error
-                if author:  # 首次抓到时补全昵称/头像
-                    if not t.nickname:
-                        t.nickname = author.get("nickname", "") or t.nickname
-                    if not t.avatar:
-                        ava = (author.get("avatar_thumb") or {}).get("url_list") or []
-                        t.avatar = ava[0] if ava else t.avatar
-                s.add(t)
-                target_name = t.nickname or t.sec_uid[:12]
-            s.commit()
-            for rec, _, _ in new_records:
-                s.refresh(rec)
-
-        if new_records and not first_scan:
-            await self._notify_new(target_name, [aw for _, aw, _ in new_records])
-
-        await asyncio.gather(*(self._download(rec.id, aw, base_dir, proxy)
-                               for rec, aw, should_download in new_records
-                               if should_download))
-        return {"ok": not error, "new": len(new_records), "error": error}
-
-    # ── 快手:创作者作品监控(浏览器拦截 GraphQL,与抖音同范式)──
-    async def _scan_ks_target_locked(self, target_id: int) -> dict:
-        with get_session() as s:
-            target = s.get(MonitorTarget, target_id)
-            if not target:
-                return {"ok": False, "error": "target not found"}
-            first_scan = target.last_scan_at is None
-            identity = self.browser.anon_identity()
-            proxy = ""
-            if target.account_id:
-                acc = s.get(DouyinAccount, target.account_id)
-                if acc:
-                    if self._proxy_bad(acc):
-                        return self._mark_target_skip(
-                            target_id, "账号代理标记为不可用(proxy bad),已跳过以免暴露真实 IP")
-                    identity, proxy = self._identity_proxy(acc)
-            known = set(s.exec(
-                select(ContentRecord.aweme_id)
-                .where(ContentRecord.target_id == target_id)).all())
-            user_id = target.sec_uid
-            base_dir = target.download_dir or get_setting(
-                "download_dir", self.cfg.engine.media_dir)
-            quality = target.video_quality or get_setting("video_quality", "highest")
-            auto_download = target.download_enabled
-            media_filter = target.media_filter or "all"
-
-        items, author, error = await fetch_ks_videos(
-            self.browser, identity, user_id, known,
-            block_media=self.cfg.engine.block_media_resources)
-
-        new_records = []
-        seen = set()
-        for item in items:
-            aw = parse_ks_feed(item, quality)
-            if not aw or aw.aweme_id in seen:
-                continue
-            seen.add(aw.aweme_id)
-            should_download = auto_download and (
-                media_filter == "all" or aw.media_type == media_filter)
-            media_json = json.dumps([{"url": m.url, "kind": m.kind, "ext": m.ext,
-                                      "index": m.index} for m in aw.medias])
-            rec = ContentRecord(
-                platform="kuaishou", target_id=target_id, aweme_id=aw.aweme_id,
-                desc=aw.desc, media_type=aw.media_type, quality=aw.quality_label,
-                create_time=aw.create_time, cover_url=aw.cover or "",
-                like_count=aw.like_count, comment_count=aw.comment_count,
-                duration=aw.duration, media_json=media_json,
-                download_status="pending" if should_download else "skipped",
-            )
-            new_records.append((rec, aw, should_download))
-
-        target_name = ""
-        with get_session() as s:
-            for rec, _, _ in new_records:
-                s.add(rec)
-            t = s.get(MonitorTarget, target_id)
-            if t:
-                t.last_scan_at = datetime.utcnow()
-                t.last_error = error
-                if author:   # author 为 userProfile 形状
-                    p = parse_ks_self_user(author)
-                    if not t.nickname:
-                        t.nickname = p.get("nickname") or t.nickname
-                    if not t.avatar:
-                        t.avatar = p.get("avatar") or t.avatar
-                s.add(t)
-                target_name = t.nickname or (user_id[:12] if user_id else "kuaishou")
-            s.commit()
-            for rec, _, _ in new_records:
-                s.refresh(rec)
-
-        if new_records and not first_scan:
-            await self._notify_new(target_name, [aw for _, aw, _ in new_records])
-
-        await asyncio.gather(*(self._download(rec.id, aw, base_dir, proxy)
-                               for rec, aw, should_download in new_records
-                               if should_download))
-        return {"ok": not error, "new": len(new_records), "error": error}
-
-    def _mark_target_skip(self, target_id: int, msg: str) -> dict:
-        """把跳过原因写到目标 last_error,并推进 last_scan_at(避免下轮立刻重试)。"""
-        with get_session() as s:
-            t = s.get(MonitorTarget, target_id)
-            if t:
-                t.last_scan_at = datetime.utcnow()
-                t.last_error = msg
-                s.add(t); s.commit()
-        return {"ok": False, "new": 0, "error": msg, "skipped": True}
-
-    # ── 小红书:创作者笔记 / 关键词 监控 ──
-    async def _scan_xhs_target_locked(self, target_id: int) -> dict:
-        with get_session() as s:
-            target = s.get(MonitorTarget, target_id)
-            if not target:
-                return {"ok": False, "error": "target not found"}
-            first_scan = target.last_scan_at is None
-            kind = target.target_kind
-            user_id, keyword = target.sec_uid, target.keyword
-            xsec_token = target.xsec_token or ""
-            state = ""
-            proxy = ""
-            if target.account_id:
-                acc = s.get(DouyinAccount, target.account_id)
-                if acc:
-                    if self._proxy_bad(acc):
-                        return self._mark_target_skip(
-                            target_id, "账号代理标记为不可用(proxy bad),已跳过以免暴露真实 IP")
-                    state = acc.storage_state or ""
-                    proxy = acc.proxy or ""
-            known = set(s.exec(
-                select(ContentRecord.aweme_id)
-                .where(ContentRecord.target_id == target_id)).all())
-            base_dir = target.download_dir or get_setting(
-                "download_dir", self.cfg.engine.media_dir)
-            auto_download = target.download_enabled
-            media_filter = target.media_filter or "all"
-
-        # 小红书签名直连需要登录态里的 a1 / web_session 等 Cookie
-        cookie_str = cookie_str_from_state(state)
-        if not state or not has_a1(cookie_str):
-            msg = "小红书监控需要绑定一个已登录的小红书账号(登录态缺少 a1,请重新扫码登录)"
-            with get_session() as s:
-                t = s.get(MonitorTarget, target_id)
-                if t:
-                    t.last_scan_at = datetime.utcnow()
-                    t.last_error = msg
-                    s.add(t); s.commit()
-            return {"ok": False, "new": 0, "error": msg}
-
-        client = XhsApiClient(cookie_str, self.cfg.engine.user_agent,
-                              timeout=self.cfg.engine.request_timeout_seconds, proxy=proxy)
-        error = ""
-        author = None
-        briefs_raw: list = []
-        try:
-            if kind == "keyword":
-                briefs_raw = await client.search_notes(keyword)
-            else:
-                d = await client.notes_by_creator(user_id, xsec_token=xsec_token)
-                briefs_raw = d.get("notes") or []
-                try:
-                    author = await client.user_info(user_id)
-                except Exception:
-                    author = None
-        except XhsApiError as e:
-            error = str(e)
-        except Exception as e:
-            error = f"小红书接口请求失败: {e!r}"
-
-        # 逐条新笔记调 feed 接口拿完整媒体直链(单轮限量,避免请求过多被风控)
-        new_records = []
-        seen = set()
-        MAX_PER_SCAN = 12
-        for raw in briefs_raw:
-            brief = parse_note_brief(raw)
-            if not brief or brief["note_id"] in seen or brief["note_id"] in known:
-                continue
-            seen.add(brief["note_id"])
-            if len(new_records) >= MAX_PER_SCAN:
-                break
-            if seen and len(seen) > 1:
-                await asyncio.sleep(0.6)   # 给 feed 接口留间隔,降低被风控/限流的概率
-            note_tok = brief.get("xsec_token", "")
-            derr = ""
-            card = {}
-            try:
-                card = await client.note_detail(
-                    brief["note_id"], xsec_token=note_tok,
-                    xsec_source="pc_search" if kind == "keyword" else "pc_feed")
-            except Exception as e:
-                derr = str(e)
-            aw = parse_note_detail(card or {}, brief) if card else None
-            if not aw:
-                # 详情抓取失败也建一条 failed 记录,保留 xsec_token 便于重试
-                aw = Aweme(aweme_id=brief["note_id"], desc=brief.get("title", ""),
-                           create_time=0, author_name="", media_type="images")
-                aw.platform = "xhs"
-                aw.cover = brief.get("cover", "")
-            should_download = bool(aw.medias) and auto_download and (
-                media_filter == "all" or aw.media_type == media_filter)
-            media_json = json.dumps([{"url": m.url, "kind": m.kind, "ext": m.ext,
-                                      "index": m.index} for m in aw.medias])
-            rec = ContentRecord(
-                platform="xhs", target_id=target_id, aweme_id=aw.aweme_id, desc=aw.desc,
-                media_type=aw.media_type, quality=aw.quality_label,
-                create_time=aw.create_time, cover_url=aw.cover or "",
-                like_count=aw.like_count, comment_count=aw.comment_count,
-                duration=aw.duration, media_json=media_json, xsec_token=note_tok,
-                download_status=("pending" if should_download
-                                 else ("skipped" if aw.medias else "failed")),
-                error="" if aw.medias else (derr or "未取到媒体直链"),
-            )
-            new_records.append((rec, aw, should_download))
-
-        print(f"[xhs_scan] kind={kind} key={keyword or user_id} briefs={len(briefs_raw)} "
-              f"new_records={len(new_records)} "
-              f"with_media={sum(1 for _, a, _ in new_records if a.medias)} error={error!r}")
-
-        target_name = ""
-        with get_session() as s:
-            for rec, _, _ in new_records:
-                s.add(rec)
-            t = s.get(MonitorTarget, target_id)
-            if t:
-                t.last_scan_at = datetime.utcnow()
-                t.last_error = error
-                if author:  # 创作者资料(otherinfo)
-                    p = parse_xhs_self_user(author)
-                    if not t.nickname:
-                        t.nickname = p.get("nickname") or t.nickname
-                    if not t.avatar:
-                        t.avatar = p.get("avatar") or t.avatar
-                s.add(t)
-                target_name = t.nickname or (("#" + keyword) if kind == "keyword"
-                                             else (user_id[:12] if user_id else "xhs"))
-            s.commit()
-            for rec, _, _ in new_records:
-                s.refresh(rec)
-
-        if new_records and not first_scan:
-            await self._notify_new(target_name, [aw for _, aw, _ in new_records])
-
-        await asyncio.gather(*(self._download(rec.id, aw, base_dir, proxy)
-                               for rec, aw, should_download in new_records
-                               if should_download))
-        return {"ok": not error, "new": len(new_records), "error": error}
-
-    # ── 独立评论监控(CommentWatch)──
-    async def _scan_comment_watches(self):
-        due = []
-        with get_session() as s:
-            ws = s.exec(select(CommentWatch).where(CommentWatch.enabled == True)).all()  # noqa: E712
-            for w in ws:
-                if self._due(w.last_scan_at, w.interval_seconds):
-                    due.append(w.id)
-        for wid in due:
-            await self.scan_comment_watch(wid)
-
-    async def sync_work_comments(self, account_id: int, platform: str, item_id: str,
-                                 xsec_token: str = "") -> dict:
-        """抓「本账号某作品」的评论并落库(watch_id=0 标记本账号来源)。
-        抖音直连(comment/list 分页 + 回复,参考 CommentAll),小红书走签名直连客户端,
-        快手走浏览器拦截。返回 {ok, fetched, added, error}。"""
-        key = f"wc:{account_id}:{item_id}"
-        if key in self._inflight:
-            return {"ok": True, "fetched": 0, "added": 0, "skipped": "正在抓取中"}
-        self._inflight.add(key)
-        try:
-            async with self._account_guard(account_id, fallback_key=key):
-                return await self._sync_work_comments_locked(account_id, platform,
-                                                             item_id, xsec_token)
-        finally:
-            self._inflight.discard(key)
-
-    async def _sync_work_comments_locked(self, account_id, platform, item_id,
-                                         xsec_token) -> dict:
-        with get_session() as s:
-            acc = s.get(DouyinAccount, account_id)
-            if not acc:
-                return {"ok": False, "error": "账号不存在"}
-            state = acc.storage_state or ""
-            ua = acc.ua or self.cfg.engine.user_agent
-            proxy = acc.proxy or ""
-            identity = self.browser.identity_for(acc)
-            known = set(s.exec(select(CommentRecord.comment_id).where(
-                CommentRecord.watch_id == 0,
-                CommentRecord.aweme_id == item_id)).all())
-        fresh: list = []
-        error = ""
-        try:
-            if platform == "douyin":
-                cookie = dy_cookie_from_state(state)
-                if not cookie:
-                    return {"ok": False, "error": "账号无抖音登录态 Cookie,无法直连抓评论"}
-                client = DouyinClient(cookie, ua,
-                                      timeout=self.cfg.engine.request_timeout_seconds)
-                raw = await client.fetch_all_comments(item_id)
-                fresh = [c for c in (parse_comment(rc) for rc in raw)
-                         if c and c["comment_id"] not in known]
-            elif platform == "xhs":
-                client = self._xhs_client(state, proxy)
-                if client is None:
-                    return {"ok": False, "error": "小红书账号缺 a1 Cookie,无法抓评论"}
-                fresh = await self._xhs_fetch_comments(client, item_id, xsec_token, known)
-            elif platform == "kuaishou":
-                raw, err = await fetch_ks_comments(
-                    self.browser, identity, item_id, known,
-                    max_scrolls=self.cfg.engine.comment_max_scrolls,
-                    block_media=self.cfg.engine.block_media_resources)
-                error = err or ""
-                fresh = [c for c in (parse_ks_comment(rc) for rc in flatten_ks_comments(raw))
-                         if c and c["comment_id"] not in known]
-            elif platform == "shipinhao":
-                raw, err = await fetch_channels_comments(
-                    self.browser, identity, item_id, known,
-                    max_scrolls=self.cfg.engine.comment_max_scrolls,
-                    block_media=self.cfg.engine.block_media_resources)
-                error = err or ""
-                fresh = [c for c in (parse_channels_comment(rc)
-                                     for rc in flatten_channels_comments(raw))
-                         if c and c["comment_id"] not in known]
-            else:
-                return {"ok": False, "error": f"不支持的平台:{platform}"}
-        except Exception as e:
-            log.warning("本账号作品评论抓取失败 %s/%s: %s", platform, item_id, e)
-            return {"ok": False, "error": repr(e)}
-        # 去重落库(watch_id=0 = 本账号作品来源)
-        added = 0
-        with get_session() as s:
-            for c in fresh:
-                cid = c.get("comment_id")
-                if not cid:
-                    continue
-                exists = s.exec(select(CommentRecord).where(
-                    CommentRecord.watch_id == 0,
-                    CommentRecord.aweme_id == item_id,
-                    CommentRecord.comment_id == cid)).first()
-                if exists:
-                    continue
-                s.add(CommentRecord(platform=platform, watch_id=0, aweme_id=item_id, **c))
-                added += 1
-            s.commit()
-        return {"ok": not error or added > 0, "fetched": len(fresh),
-                "added": added, "error": error}
-
-    async def fetch_douyin_follows_direct(self, account_id: int, direction: str):
-        """抖音关注/粉丝直连(following/follower list 分页,比弹窗滚动抓得全)。
-        返回 (归一用户列表, error);拿不到时上层回退浏览器拦截,故失败无副作用。"""
-        from ..browser.account_hub import _norm_follow_user
-        with get_session() as s:
-            acc = s.get(DouyinAccount, account_id)
-            if not acc:
-                return [], "账号不存在"
-            state = acc.storage_state or ""
-            ua = acc.ua or self.cfg.engine.user_agent
-            sec_uid = acc.sec_uid or ""
-        cookie = dy_cookie_from_state(state)
-        if not cookie:
-            return [], "no_cookie"
-        client = DouyinClient(cookie, ua,
-                              timeout=self.cfg.engine.request_timeout_seconds)
-        try:
-            raw = await client.fetch_all_follows("", sec_uid, direction)
-        except Exception as e:
-            return [], repr(e)
-        out = []
-        for u in raw:
-            n = _norm_follow_user(u, direction)
-            if n:
-                out.append(n)
-        print(f"[follow-direct] dir={direction} sec_uid={sec_uid} raw={len(raw)} "
-              f"norm={len(out)}")
-        return out, ("" if out else "empty")
-
-    async def scan_comment_watch(self, watch_id: int) -> dict:
-        key = f"cw:{watch_id}"
-        if key in self._inflight:
-            return {"ok": True, "new_comments": 0, "skipped": "正在抓取中"}
-        self._inflight.add(key)
-        try:
-            with get_session() as s:
-                w = s.get(CommentWatch, watch_id)
-                account_id = w.account_id if w else None
-            async with self._account_guard(account_id, fallback_key=f"cw:{watch_id}"):
-                return await self._scan_comment_watch_locked(watch_id)
-        finally:
-            self._inflight.discard(key)
-
-    async def _scan_comment_watch_locked(self, watch_id: int) -> dict:
-        with get_session() as s:
-            w = s.get(CommentWatch, watch_id)
-            if not w:
-                return {"ok": False, "error": "watch not found"}
-            first_scan = w.last_scan_at is None
-            platform = w.platform
-            kind, mode = w.kind, w.mode
-            aweme_id, sec_uid = w.aweme_id, w.sec_uid
-            xsec_token = w.xsec_token or ""
-            name = w.title or aweme_id or (sec_uid[:12] if sec_uid else "watch")
-            state = creator_state = proxy = ""
-            identity = self.browser.anon_identity()
-            has_creator = False
-            if w.account_id:
-                acc = s.get(DouyinAccount, w.account_id)
-                if acc:
-                    if self._proxy_bad(acc):
-                        msg = "账号代理标记为不可用(proxy bad),已跳过以免暴露真实 IP"
-                        w2 = s.get(CommentWatch, watch_id)
-                        if w2:
-                            w2.last_scan_at = datetime.utcnow()
-                            w2.last_error = msg
-                            s.add(w2); s.commit()
-                        return {"ok": False, "new_comments": 0, "error": msg, "skipped": True}
-                    state = acc.storage_state or ""
-                    creator_state = acc.creator_storage_state or ""
-                    proxy = acc.proxy or ""
-                    has_creator = bool(creator_state)
-                    identity = self.browser.identity_for(acc)
-
-        error = ""
-        total_new = 0
-        author = None
-        if platform == "xhs" and not state:
-            msg = "小红书评论监控需要绑定一个已登录的小红书账号(笔记页需登录)"
-            with get_session() as s:
-                w = s.get(CommentWatch, watch_id)
-                if w:
-                    w.last_scan_at = datetime.utcnow()
-                    w.last_error = msg
-                    s.add(w); s.commit()
-            return {"ok": False, "new_comments": 0, "error": msg}
-        try:
-            if platform == "xhs" and kind == "user":
-                total_new, author = await self._cw_xhs_creator(watch_id, state, sec_uid,
-                                                               xsec_token, name, first_scan, proxy)
-            elif platform == "xhs":   # 单条笔记
-                total_new, author = await self._cw_xhs_note(watch_id, state, aweme_id,
-                                                            xsec_token, name, first_scan, proxy)
-            elif platform == "kuaishou" and kind == "user":
-                total_new, author = await self._cw_ks_user(watch_id, identity, sec_uid,
-                                                           name, first_scan)
-            elif platform == "kuaishou":   # 单条作品
-                total_new, author = await self._cw_ks_video(watch_id, identity, aweme_id,
-                                                            name, first_scan)
-            elif kind == "user" and mode == "creator":
-                total_new, author = await self._cw_creator(watch_id, identity, has_creator,
-                                                           name, first_scan)
-            elif kind == "user":
-                total_new, author = await self._cw_user_public(watch_id, identity, sec_uid,
-                                                               name, first_scan)
-            else:  # video
-                total_new, author = await self._cw_video(watch_id, identity, aweme_id,
-                                                         name, first_scan)
-        except Exception as e:
-            error = repr(e)
-            log.warning("评论监控 %s 失败: %s", watch_id, e)
-
-        with get_session() as s:
-            w = s.get(CommentWatch, watch_id)
-            if w:
-                w.last_scan_at = datetime.utcnow()
-                w.last_error = error
-                if author:
-                    if not w.title:
-                        w.title = author.get("nickname") or w.title
-                    if not w.avatar:
-                        ava = (author.get("avatar_thumb") or {}).get("url_list") or []
-                        w.avatar = ava[0] if ava else w.avatar
-                w.comment_count = len(s.exec(select(CommentRecord.id)
-                                             .where(CommentRecord.watch_id == watch_id)).all())
-                s.add(w); s.commit()
-        return {"ok": not error, "new_comments": total_new, "error": error}
-
-    async def _ingest(self, watch_id, aweme_id, fresh, name, work_desc, first_scan,
-                      platform="douyin") -> int:
-        """fresh: parse_comment 结果(无 aweme_id)。入库 + 按时间水位线推送。"""
-        if not fresh:
-            return 0
-        with get_session() as s:
-            times = s.exec(select(CommentRecord.create_time)
-                           .where(CommentRecord.watch_id == watch_id)
-                           .where(CommentRecord.aweme_id == aweme_id)).all()
-            prev_max = max([t for t in times if t] or [0])
-            for c in fresh:
-                s.add(CommentRecord(platform=platform, watch_id=watch_id,
-                                    aweme_id=aweme_id, **c))
-            s.commit()
-        newer = [c for c in fresh if c["create_time"] > prev_max]
-        if not first_scan and newer:
-            await self._notify_comments(name, work_desc, newer)
-        return len(fresh)
-
-    def _comment_watch_settings(self, watch_id: int) -> dict:
-        cfg = self.cfg.engine
-        with get_session() as s:
-            watch = s.get(CommentWatch, watch_id)
-            return {
-                "recent_works": ((watch.recent_works if watch else 0)
-                                 or cfg.comment_recent_works),
-                "recent_days": ((watch.recent_days if watch else 0)
-                                or cfg.comment_recent_days),
-                "max_scrolls": ((watch.max_scrolls if watch else 0)
-                                or cfg.comment_max_scrolls),
-            }
-
-    async def _cw_video(self, watch_id, identity, aweme_id, name, first_scan):
-        cfg = self.cfg.engine
-        settings = self._comment_watch_settings(watch_id)
-        with get_session() as s:
-            known = set(s.exec(select(CommentRecord.comment_id)
-                               .where(CommentRecord.watch_id == watch_id)
-                               .where(CommentRecord.aweme_id == aweme_id)).all())
-        raw, err = await fetch_comments(self.browser, identity, aweme_id, known,
-                                        max_scrolls=settings["max_scrolls"],
-                                        block_media=cfg.block_media_resources)
-        if err:
-            log.info("评论监控(视频)%s: %s", aweme_id, err)
-        fresh = [c for c in (parse_comment(rc) for rc in raw) if c]
-        n = await self._ingest(watch_id, aweme_id, fresh, name, name, first_scan)
-        return n, None
-
-    async def _cw_user_public(self, watch_id, identity, sec_uid, name, first_scan):
-        cfg = self.cfg.engine
-        settings = self._comment_watch_settings(watch_id)
-        items, author, err = await fetch_videos(self.browser, identity, sec_uid, set(),
-                                                max_scrolls=4,
-                                                block_media=cfg.block_media_resources)
-        if err:
-            log.info("评论监控(账号)%s: %s", sec_uid, err)
-        cutoff = int(time.time()) - settings["recent_days"] * 86400
-        works = []
-        for it in items:
-            aid = str(it.get("aweme_id") or "")
-            ct = int(it.get("create_time") or 0)
-            if aid and ct >= cutoff:
-                works.append((aid, (it.get("desc") or "")))
-        works = works[:settings["recent_works"]]
-        total = 0
-        for aid, desc in works:
-            with get_session() as s:
-                known = set(s.exec(select(CommentRecord.comment_id)
-                                   .where(CommentRecord.watch_id == watch_id)
-                                   .where(CommentRecord.aweme_id == aid)).all())
-            raw, _e = await fetch_comments(self.browser, identity, aid, known,
-                                           max_scrolls=settings["max_scrolls"],
-                                           block_media=cfg.block_media_resources)
-            fresh = [c for c in (parse_comment(rc) for rc in raw) if c]
-            total += await self._ingest(watch_id, aid, fresh, name, desc, first_scan)
-        return total, author
-
-    # ── 快手评论监控(浏览器拦截 GraphQL)──
-    async def _cw_ks_video(self, watch_id, identity, photo_id, name, first_scan):
-        cfg = self.cfg.engine
-        settings = self._comment_watch_settings(watch_id)
-        with get_session() as s:
-            known = set(s.exec(select(CommentRecord.comment_id)
-                               .where(CommentRecord.watch_id == watch_id)
-                               .where(CommentRecord.aweme_id == photo_id)).all())
-        raw, err = await fetch_ks_comments(self.browser, identity, photo_id, known,
-                                           max_scrolls=settings["max_scrolls"],
-                                           block_media=cfg.block_media_resources)
-        if err:
-            log.info("评论监控(快手作品)%s: %s", photo_id, err)
-        fresh = [c for c in (parse_ks_comment(rc) for rc in flatten_ks_comments(raw)) if c]
-        n = await self._ingest(watch_id, photo_id, fresh, name, name, first_scan,
-                               platform="kuaishou")
-        return n, None
-
-    async def _cw_ks_user(self, watch_id, identity, user_id, name, first_scan):
-        cfg = self.cfg.engine
-        settings = self._comment_watch_settings(watch_id)
-        items, author, err = await fetch_ks_videos(self.browser, identity, user_id, set(),
-                                                   max_scrolls=4,
-                                                   block_media=cfg.block_media_resources)
-        if err:
-            log.info("评论监控(快手账号)%s: %s", user_id, err)
-        works = []
-        cutoff = int(time.time()) - settings["recent_days"] * 86400
-        for feed in items:
-            aw = parse_ks_feed(feed)
-            if aw and (not aw.create_time or aw.create_time >= cutoff):
-                works.append((aw.aweme_id, aw.desc))
-                if len(works) >= settings["recent_works"]:
-                    break
-        total = 0
-        for pid, desc in works:
-            with get_session() as s:
-                known = set(s.exec(select(CommentRecord.comment_id)
-                                   .where(CommentRecord.watch_id == watch_id)
-                                   .where(CommentRecord.aweme_id == pid)).all())
-            raw, _e = await fetch_ks_comments(self.browser, identity, pid, known,
-                                              max_scrolls=settings["max_scrolls"],
-                                              block_media=cfg.block_media_resources)
-            fresh = [c for c in (parse_ks_comment(rc) for rc in flatten_ks_comments(raw)) if c]
-            total += await self._ingest(watch_id, pid, fresh, name, desc, first_scan,
-                                        platform="kuaishou")
-        author_dict = parse_ks_self_user(author) if author else None
-        return total, ({"nickname": author_dict["nickname"],
-                        "avatar_thumb": {"url_list": [author_dict["avatar"]]}}
-                       if author_dict else None)
-
-    async def _cw_creator(self, watch_id, identity, has_creator, name, first_scan):
-        if not has_creator:
-            log.warning("评论监控 %s 选创作中心,但账号无创作者登录态", watch_id)
-            return 0, None
-        cfg = self.cfg.engine
-        settings = self._comment_watch_settings(watch_id)
-        with get_session() as s:
-            known = set(s.exec(select(CommentRecord.comment_id)
-                               .where(CommentRecord.watch_id == watch_id)).all())
-            times = s.exec(select(CommentRecord.create_time)
-                           .where(CommentRecord.watch_id == watch_id)).all()
-            prev_max = max([t for t in times if t] or [0])
-        raw, err = await fetch_creator_comments(self.browser, identity, known,
-                                                page_url=cfg.creator_comment_url,
-                                                max_scrolls=settings["max_scrolls"],
-                                                block_media=cfg.block_media_resources)
-        if err:
-            log.info("评论监控(创作中心): %s", err)
-        fresh = [c for c in (parse_creator_comment(rc) for rc in raw) if c]
-        if not fresh:
-            return 0, None
-        with get_session() as s:
-            for c in fresh:
-                s.add(CommentRecord(watch_id=watch_id, **c))   # c 自带 aweme_id
-            s.commit()
-        newer = [c for c in fresh if c["create_time"] > prev_max]
-        if not first_scan and newer:
-            await self._notify_comments(name, "(创作中心)", newer)
-        return len(fresh), None
-
-    # ── 小红书评论监控(签名直连 API)──
-    def _xhs_client(self, state: str, proxy: str = ""):
-        cookie_str = cookie_str_from_state(state)
-        if not has_a1(cookie_str):
-            return None
-        return XhsApiClient(cookie_str, self.cfg.engine.user_agent,
-                            timeout=self.cfg.engine.request_timeout_seconds, proxy=proxy)
-
-    async def _xhs_fetch_comments(self, client, note_id, xsec_token, known) -> list:
-        try:
-            d = await client.note_comments(note_id, xsec_token=xsec_token)
-            raw = d.get("comments") or []
-        except Exception as e:
-            log.info("评论监控(小红书)%s: %s", note_id, e)
-            return []
-        fresh = [c for c in (parse_xhs_comment(rc) for rc in flatten_xhs_comments(raw)) if c]
-        return [c for c in fresh if c["comment_id"] not in known]
-
-    async def _cw_xhs_note(self, watch_id, state, note_id, xsec_token, name, first_scan,
-                           proxy=""):
-        client = self._xhs_client(state, proxy)
-        if client is None:
-            return 0, None
-        with get_session() as s:
-            known = set(s.exec(select(CommentRecord.comment_id)
-                               .where(CommentRecord.watch_id == watch_id)
-                               .where(CommentRecord.aweme_id == note_id)).all())
-        fresh = await self._xhs_fetch_comments(client, note_id, xsec_token, known)
-        n = await self._ingest(watch_id, note_id, fresh, name, name, first_scan,
-                               platform="xhs")
-        return n, None
-
-    async def _cw_xhs_creator(self, watch_id, state, user_id, xsec_token, name, first_scan,
-                              proxy=""):
-        settings = self._comment_watch_settings(watch_id)
-        client = self._xhs_client(state, proxy)
-        if client is None:
-            return 0, None
-        try:
-            d = await client.notes_by_creator(user_id, xsec_token=xsec_token)
-            briefs_raw = d.get("notes") or []
-            author = await client.user_info(user_id)
-        except Exception as e:
-            log.info("评论监控(小红书创作者)%s: %s", user_id, e)
-            briefs_raw, author = [], None
-        briefs = [b for b in (parse_note_brief(r) for r in briefs_raw) if b]
-        cutoff = int(time.time()) - settings["recent_days"] * 86400
-        briefs = [b for b in briefs
-                  if not b.get("create_time") or b["create_time"] >= cutoff]
-        briefs = briefs[:settings["recent_works"]]
-        total = 0
-        for b in briefs:
-            nid = b["note_id"]
-            with get_session() as s:
-                known = set(s.exec(select(CommentRecord.comment_id)
-                                   .where(CommentRecord.watch_id == watch_id)
-                                   .where(CommentRecord.aweme_id == nid)).all())
-            fresh = await self._xhs_fetch_comments(client, nid, b.get("xsec_token", ""), known)
-            total += await self._ingest(watch_id, nid, fresh, name, b.get("title", ""),
-                                        first_scan, platform="xhs")
-        author_dict = parse_xhs_self_user(author) if author else None
-        return total, ({"nickname": author_dict["nickname"],
-                        "avatar_thumb": {"url_list": [author_dict["avatar"]]}}
-                       if author_dict else None)
-
-    # ── 发布(小红书创作平台)+ 跨平台转发 ──
-    def _content_files(self, rec: ContentRecord) -> list:
-        """收集一条作品记录在本地的媒体文件路径。"""
-        if not rec.local_path:
-            return []
-        p = Path(rec.local_path)
-        if p.is_file():
-            return [str(p)]
-        folder = p if p.is_dir() else p.parent
-        if not folder.exists():
-            return []
-        # 文件名形如 {aweme_id}_{title}_{index}.{ext};按末尾数字序号排(而非字典序,
-        # 否则 10 张以上会 _10 排到 _2 前面 —— 图集顺序错乱、封面选错)。
-        def _idx_key(f: Path):
-            tail = f.stem.rsplit("_", 1)[-1]
-            return (0, int(tail)) if tail.isdigit() else (1, f.name)
-        cands = [f for f in folder.glob(f"{rec.aweme_id}_*")
-                 if f.is_file() and not f.name.endswith(".part")]
-        return [str(f) for f in sorted(cands, key=_idx_key)]
-
-    def create_relay_publish(self, content_id: int, account_id: int,
-                             target_platform: str = "xhs",
-                             title: Optional[str] = None, desc: Optional[str] = None,
-                             topics: Optional[str] = None,
-                             visibility: str = "public", allow_save: bool = True,
-                             media_order: Optional[list] = None
-                             ) -> Optional[int]:
-        """从已下载作品创建发往目标平台(小红书/抖音/视频号)的发布任务。返回任务 id。
-
-        只接收作品 id,内部自开会话取记录,避免跨会话传入已绑定的 ORM 对象。
-        target_platform: xhs / douyin / shipinhao。
-        title/desc/topics 为 None 时沿用作品原始内容;传了则用编辑后的值(发布前可改)。
-        """
-        with get_session() as s:
-            rec = s.get(ContentRecord, content_id)
-            if not rec:
-                return None
-            files = self._content_files(rec)
-            if not files:
-                return None
-            # 转发前若在弹窗里剔除/调序了图片,media_order 是保留下来的原始序号(按新顺序)。
-            # 按它过滤+重排本地文件(首个=封面);越界序号忽略,全无效则回退全部原序。
-            if media_order:
-                picked = [files[i] for i in media_order
-                          if isinstance(i, int) and 0 <= i < len(files)]
-                if picked:
-                    files = picked
-            title_cap = {"douyin": 30, "shipinhao": 16}.get(target_platform, 20)
-            t_title = (title if title is not None else (rec.desc or ""))[:title_cap]
-            t_desc = desc if desc is not None else (rec.desc or "")
-            t_topics = topics if topics is not None else ""
-            task = PublishTask(
-                platform=target_platform, account_id=account_id,
-                media_type="video" if rec.media_type == "video" else "images",
-                title=t_title, desc=t_desc, topics=t_topics,
-                visibility=visibility, allow_save=allow_save,
-                media_json=json.dumps(files),
-                source_platform=rec.platform, source_content_id=rec.id,
-            )
-            s.add(task); s.commit(); s.refresh(task)
-            return task.id
-
-    async def _process_publish(self):
-        due = []
-        now = datetime.utcnow()
-        with get_session() as s:
-            tasks = s.exec(select(PublishTask)
-                           .where(PublishTask.status == "pending")).all()
-            for t in tasks:
-                if t.scheduled_at is None or t.scheduled_at <= now:
-                    due.append(t.id)
-        for tid in due:
-            await self.publish_task(tid)
-
-    async def publish_task(self, task_id: int) -> dict:
-        if task_id in self._publishing:
-            return {"ok": False, "error": "正在发布中"}
-        self._publishing.add(task_id)
-        try:
-            with get_session() as s:
-                t = s.get(PublishTask, task_id)
-                account_id = t.account_id if t else None
-            # 发布串行 + 该账号串行(有头浏览器会接管该账号 profile,不能与抓取并发)
-            async with self._publish_sem:
-                async with self._account_guard(account_id, fallback_key=f"pub:{task_id}"):
-                    return await self._publish_task_locked(task_id)
-        finally:
-            self._publishing.discard(task_id)
-
-    async def _publish_task_locked(self, task_id: int) -> dict:
-        with get_session() as s:
-            t = s.get(PublishTask, task_id)
-            if not t:
-                return {"ok": False, "error": "任务不存在"}
-            if t.status in ("done", "publishing"):
-                return {"ok": False, "error": f"任务状态为 {t.status}"}
-            state = ""
-            identity = self.browser.anon_identity()
-            if t.account_id:
-                acc = s.get(DouyinAccount, t.account_id)
-                if acc:
-                    # 发布用创作平台态;一次扫码已把创作 cookie 并入 storage_state,故回退它
-                    state = acc.creator_storage_state or acc.storage_state or ""
-                    identity = self.browser.identity_for(acc)
-            media_type, title, desc, topics = t.media_type, t.title, t.desc, t.topics
-            visibility, allow_save = t.visibility, t.allow_save
-            location = getattr(t, "location", "") or ""
-            platform = t.platform
-            files = _loads_list(t.media_json)
-            t.status = "publishing"; t.error = ""
-            s.add(t); s.commit()
-
-        if platform == "kuaishou":
-            # 快手发布:登录态在该账号持久 profile 里(creator/storage 任一即可),走浏览器自动化
-            if not state:
-                return await self._finish_publish(
-                    task_id, False, "", "该账号未完成快手「创作者登录」,请先在账号页点「创作者登录」")
-            try:
-                ok, url, err = await publish_kuaishou(self.browser, identity, state,
-                                                      media_type, title, desc, files,
-                                                      topics=topics, headed=True)
-            except Exception as e:
-                ok, url, err = False, "", f"发布异常: {e!r}"
-            return await self._finish_publish(task_id, ok, url, err, platform="kuaishou")
-
-        if platform == "shipinhao":
-            # 视频号发布:登录态在该账号持久 profile 里,走浏览器自动化(wujie shadowRoot)
-            if not state:
-                return await self._finish_publish(
-                    task_id, False, "", "该账号未完成视频号登录,请先在账号页点「视频号登录」")
-            try:
-                ok, url, err = await publish_channels(self.browser, identity, state,
-                                                      media_type, title, desc, files,
-                                                      topics=topics, headed=True,
-                                                      location=location)
-            except Exception as e:
-                ok, url, err = False, "", f"发布异常: {e!r}"
-            return await self._finish_publish(task_id, ok, url, err, platform="shipinhao")
-
-        if platform == "douyin":
-            # 抖音发布:同快手走浏览器自动化,登录态在该账号持久 profile 里
-            if not state:
-                return await self._finish_publish(
-                    task_id, False, "", "该账号未完成抖音「创作者登录」,请先在账号页点「创作者登录」")
-            try:
-                ok, url, err = await publish_douyin(self.browser, identity, state,
-                                                    media_type, title, desc, files,
-                                                    topics=topics, visibility=visibility,
-                                                    allow_save=allow_save, headed=True)
-            except Exception as e:
-                ok, url, err = False, "", f"发布异常: {e!r}"
-            return await self._finish_publish(task_id, ok, url, err, platform="douyin")
-
-        if not state:
-            return await self._finish_publish(
-                task_id, False, "", "该账号未完成小红书「创作者登录」,请先在账号页点「创作者登录」")
-
-        try:
-            ok, url, err = await publish_xhs(self.browser, identity, state, media_type,
-                                             title, desc, files, topics=topics,
-                                             headed=True)
-        except Exception as e:
-            ok, url, err = False, "", f"发布异常: {e!r}"
-        return await self._finish_publish(task_id, ok, url, err)
-
-    async def _finish_publish(self, task_id, ok, url, err, platform="xhs") -> dict:
-        with get_session() as s:
-            t = s.get(PublishTask, task_id)
-            if t:
-                t.status = "done" if ok else "failed"
-                t.result_url = url or t.result_url
-                t.error = "" if ok else err
-                s.add(t); s.commit()
-        if ok:
-            try:
-                with get_session() as s:
-                    chans = s.exec(select(NotificationChannel)
-                                   .where(NotificationChannel.enabled == True)).all()  # noqa: E712
-                    channels = [{"type": c.type, "config": _loads(c.config)} for c in chans]
-                if channels:
-                    pname = {"kuaishou": "快手", "douyin": "抖音",
-                             "shipinhao": "视频号"}.get(platform, "小红书")
-                    await notify_all(channels, f"{pname}发布成功", url or "已发布一条作品")
-            except Exception:
-                pass
-        return {"ok": ok, "url": url, "error": err}
-
-    # ── 活跃时段(夜间静默)──
-    def _in_active_window(self) -> bool:
-        """当前是否处于允许写操作的活跃时段(按东八区小时)。夜间静默,降低深夜齐发特征。
-        end<=start 视为配置异常/全天放行;end>24 表示跨零点。"""
-        if not self.cfg.engine.quiet_hours_enabled:
-            return True
-        start = self.cfg.engine.active_hours_start
-        end = self.cfg.engine.active_hours_end
-        if end <= start:
-            return True
-        h = (datetime.utcnow() + timedelta(hours=8)).hour   # 东八区(账号默认时区)
-        if end <= 24:
-            return start <= h < end
-        return h >= start or h < (end - 24)                 # 跨零点
-
-    # ── 自动评论:规则生成任务 + 任务执行 ──
-    @staticmethod
-    def _today_start() -> datetime:
-        n = datetime.utcnow()
-        return datetime(n.year, n.month, n.day)
-
-    @staticmethod
-    def _hour_ago() -> datetime:
-        return datetime.utcnow() - timedelta(hours=1)
-
-    def _acct_today_count(self, s, account_id) -> int:
-        """该账号今日已成功发出的评论数(跨所有规则,用于全局每日上限)。"""
-        if not account_id:
-            return 0
-        return len(s.exec(select(CommentTask.id)
-                          .where(CommentTask.account_id == account_id)
-                          .where(CommentTask.status == "done")
-                          .where(CommentTask.done_at >= self._today_start())).all())
-
-    def _acct_hour_comment_count(self, account_id) -> int:
-        """该账号近一小时已成功发出的评论数(每小时配额,比日上限更贴人类节律)。"""
-        if not account_id:
-            return 0
-        with get_session() as s:
-            return len(s.exec(select(CommentTask.id)
-                              .where(CommentTask.account_id == account_id)
-                              .where(CommentTask.status == "done")
-                              .where(CommentTask.done_at >= self._hour_ago())).all())
-
-    def _rule_today_count(self, s, rule_id) -> int:
-        return len(s.exec(select(CommentTask.id)
-                          .where(CommentTask.rule_id == rule_id)
-                          .where(CommentTask.status == "done")
-                          .where(CommentTask.done_at >= self._today_start())).all())
-
-    def _acct_gap_ok(self, account_id) -> bool:
-        """距该账号上一条成功评论是否已超过全局最小间隔(防同账号连发)。"""
-        if not account_id:
-            return True
-        gap = self.cfg.engine.comment_min_gap_seconds
-        if gap <= 0:
-            return True
-        with get_session() as s:
-            rows = s.exec(select(CommentTask.done_at)
-                          .where(CommentTask.account_id == account_id)
-                          .where(CommentTask.status == "done")).all()
-        last = max([d for d in rows if d] or [None])
-        return last is None or (datetime.utcnow() - last).total_seconds() >= gap
-
-    async def _process_comment_rules(self):
-        due = []
-        with get_session() as s:
-            rules = s.exec(select(CommentRule).where(CommentRule.enabled == True)).all()  # noqa: E712
-            for r in rules:
-                if self._due(r.last_run_at, r.interval_seconds):
-                    due.append(r.id)
-        for rid in due:
-            try:
-                await self.run_comment_rule(rid)
-            except Exception as e:
-                log.warning("自动评论规则 %s 生成失败: %s", rid, e)
-                self._mark_rule(rid, f"生成失败: {e!r}")
-
-    def _ai_settings(self):
-        """读全局 AI 文案设置;未启用返回 None(引擎据此决定是否调大模型)。"""
-        if get_setting("ai_enabled", "0") != "1":
-            return None
-        return {
-            "base_url": get_setting("ai_base_url", ""),
-            "api_key": get_setting("ai_api_key", ""),
-            "model": get_setting("ai_model", ""),
-            "prompt": get_setting("ai_prompt", ""),
-            "temperature": get_setting("ai_temperature", "0.9"),
-        }
-
-    def _mark_rule(self, rule_id, error: str):
-        with get_session() as s:
-            r = s.get(CommentRule, rule_id)
-            if r:
-                r.last_run_at = datetime.utcnow()
-                r.last_error = error
-                s.add(r); s.commit()
-
-    async def run_comment_rule(self, rule_id: int) -> dict:
-        """跑一轮规则:发现目标 -> 去重/过滤 -> 生成 CommentTask(错峰排期)。"""
-        with get_session() as s:
-            r = s.get(CommentRule, rule_id)
-            if not r:
-                return {"ok": False, "error": "规则不存在"}
-            rf = dict(platform=r.platform, mode=r.mode, target_kind=r.target_kind,
-                      keyword=r.keyword, sec_uid=r.sec_uid, aweme_id=r.aweme_id,
-                      xsec_token=r.xsec_token, daily_cap=r.daily_cap,
-                      min_gap=r.min_gap_seconds, max_per_run=r.max_per_run,
-                      account_id=r.account_id, reply_filter=(r.reply_filter or "").strip(),
-                      skip_keywords=r.skip_keywords or "",
-                      require_review=bool(r.require_review))
-            templates = compose.parse_templates(r.templates)
-            use_ai = bool(r.use_ai)
-            acc = s.get(DouyinAccount, r.account_id) if r.account_id else None
-            if acc and self._proxy_bad(acc):
-                self._mark_rule(rule_id, "账号代理标记为不可用(proxy bad),已跳过")
-                return {"ok": False, "error": "proxy bad"}
-            acc_state = acc.storage_state if acc else ""
-            acc_proxy = acc.proxy if acc else ""
-            acc_sec_uid = acc.sec_uid if acc else ""
-            acc_nick = acc.nickname if acc else ""
-            identity = self.browser.identity_for(acc) if acc else self.browser.anon_identity()
-
-        if not rf["account_id"] or not acc:
-            self._mark_rule(rule_id, "未绑定发评论账号")
-            return {"ok": False, "error": "未绑定账号"}
-        if not templates:
-            self._mark_rule(rule_id, "未配置文案模板")
-            return {"ok": False, "error": "未配置文案模板"}
-
-        skip_words = [w.strip() for w in rf["skip_keywords"].split(",") if w.strip()]
-        ai = self._ai_settings() if use_ai else None
-
-        async with self._account_guard(rf["account_id"], fallback_key=f"rule:{rule_id}"):
-            try:
-                cands, error = await self._discover_targets(
-                    rf, acc_state, acc_proxy, acc_sec_uid, acc_nick, identity)
-            except Exception as e:
-                self._mark_rule(rule_id, f"发现目标失败: {e!r}")
-                return {"ok": False, "error": repr(e)}
-
-        # 过滤 + 去重 + 生成
-        created = 0
-        with get_session() as s:
-            existing = set()
-            for row in s.exec(select(CommentTask.aweme_id, CommentTask.target_comment_id)
-                              .where(CommentTask.rule_id == rule_id)).all():
-                existing.add((row[0], row[1]))
-            # 单列 select:exec().all() 直接返回标量(同 known= 查询的写法),勿用 (a,) 解包
-            acct_commented = set(s.exec(
-                select(CommentTask.aweme_id)
-                .where(CommentTask.account_id == rf["account_id"])).all())
-            remain = min(rf["max_per_run"],
-                         max(0, rf["daily_cap"] - self._rule_today_count(s, rule_id)))
-            cap = self.cfg.engine.comment_daily_cap_per_account
-            if cap > 0:
-                remain = min(remain, max(0, cap - self._acct_today_count(s, rf["account_id"])))
-
-            base = datetime.utcnow()
-            gap = max(1, rf["min_gap"], self.cfg.engine.comment_min_gap_seconds)
-            jitter = max(0.0, self.cfg.engine.comment_jitter)
-            offset = 0.0
-            to_rest = random.randint(3, 6)   # 突发+休息:连发几条后插一段长歇,别匀速排队
-            skip = {"dup": 0, "skip_kw": 0, "filter": 0, "empty": 0, "cap": 0}
-            for c in cands:
-                if remain <= 0:
-                    skip["cap"] += 1
-                    continue
-                key = (c["aweme_id"], c.get("target_comment_id", ""))
-                if key in existing:
-                    skip["dup"] += 1
-                    continue
-                # auto_comment:同账号不在同一作品下重复评论
-                if rf["mode"] == "auto_comment" and c["aweme_id"] in acct_commented:
-                    skip["dup"] += 1
-                    continue
-                text_blob = (c.get("source_text", "") or "")
-                if skip_words and any(w in text_blob for w in skip_words):
-                    skip["skip_kw"] += 1
-                    continue
-                if rf["mode"] == "auto_reply" and rf["reply_filter"] \
-                        and rf["reply_filter"] not in text_blob:
-                    skip["filter"] += 1
-                    continue
-                content = ""
-                if ai:   # 优先大模型生成,失败回退模板库
-                    try:
-                        gctx = dict(c.get("ctx", {}))
-                        gctx.update(source_text=c.get("source_text", ""),
-                                    platform=rf["platform"], mode=rf["mode"])
-                        content = await compose.generate(gctx, ai)
-                    except Exception as e:
-                        log.info("AI 文案生成失败,回退模板: %s", e)
-                        content = ""
-                if not content:
-                    content = compose.render(templates, c.get("ctx", {}))
-                if not content:
-                    skip["empty"] += 1
-                    continue
-                step = gap * (1.0 + random.uniform(-jitter, jitter)) if jitter else gap
-                to_rest -= 1
-                if to_rest <= 0:                 # 一簇发完,插一段 3~8 倍 gap 的长歇再继续
-                    step += gap * random.uniform(3, 8)
-                    to_rest = random.randint(3, 6)
-                offset += step
-                sched = base + timedelta(seconds=offset)
-                # 草稿审核:生成 draft,引擎不会自动发,等人工通过
-                status = "draft" if rf["require_review"] else "pending"
-                s.add(CommentTask(
-                    platform=rf["platform"], rule_id=rule_id, account_id=rf["account_id"],
-                    aweme_id=c["aweme_id"], xsec_token=c.get("xsec_token", ""),
-                    target_comment_id=c.get("target_comment_id", ""),
-                    target_nick=c.get("target_nick", ""), content=content,
-                    scheduled_at=sched, status=status))
-                existing.add(key)
-                acct_commented.add(c["aweme_id"])
-                created += 1
-
-            # 跳过原因汇总(让"发现N个却生成0条"能解释清楚)
-            parts = []
-            if skip["filter"]:
-                parts.append(f'{skip["filter"]}条不含回复过滤词「{rf["reply_filter"]}」')
-            if skip["skip_kw"]:
-                parts.append(f'{skip["skip_kw"]}条命中跳过词')
-            if skip["dup"]:
-                parts.append(f'{skip["dup"]}条已生成过/已评论过')
-            if skip["empty"]:
-                parts.append(f'{skip["empty"]}条文案渲染为空')
-            if skip["cap"]:
-                parts.append(f'{skip["cap"]}条超出本轮上限/每日上限')
-            note = ";".join(parts)
-
-            r = s.get(CommentRule, rule_id)
-            if r:
-                r.last_run_at = datetime.utcnow()
-                if error:
-                    r.last_error = error
-                elif not cands:
-                    r.last_error = "本轮未发现可评论目标"
-                elif created == 0:
-                    r.last_error = f"发现{len(cands)}个目标但生成0条:{note or '全部被排除'}"
-                else:
-                    r.last_error = ""
-                s.add(r)
-            s.commit()
-        log.info("自动评论规则 %s:发现 %s 候选,生成 %s 条任务 (skip=%s)",
-                 rule_id, len(cands), created, skip)
-        return {"ok": True, "created": created, "candidates": len(cands),
-                "skipped": skip, "note": note, "error": error,
-                "review": rf["require_review"]}
-
-    async def _discover_targets(self, rf, state, proxy, acc_sec_uid, acc_nick, identity):
-        """按规则模式发现可评论目标。返回 (candidates, error)。
-        candidate: {aweme_id, xsec_token, target_comment_id, target_nick, ctx, source_text}"""
-        platform, mode, kind = rf["platform"], rf["mode"], rf["target_kind"]
-        cands: list = []
-        # ── 小红书:签名直连 ──
-        if platform == "xhs":
-            client = self._xhs_client(state, proxy)
-            if client is None:
-                return [], "账号登录态缺少 a1,请重新扫码登录"
-            if mode == "auto_comment":
-                if kind == "keyword":
-                    raw = await client.search_notes(rf["keyword"])
-                else:   # creator
-                    d = await client.notes_by_creator(rf["sec_uid"], xsec_token=rf["xsec_token"])
-                    raw = d.get("notes") or []
-                for it in raw:
-                    b = parse_note_brief(it)
-                    if not b:
-                        continue
-                    cands.append({"aweme_id": b["note_id"],
-                                  "xsec_token": b.get("xsec_token", ""),
-                                  "target_comment_id": "", "target_nick": "",
-                                  "ctx": {"kw": rf["keyword"]},
-                                  "source_text": b.get("title", "")})
-            else:   # auto_reply:回复自己作品的评论
-                notes = []
-                if kind == "work" and rf["aweme_id"]:
-                    notes = [{"note_id": rf["aweme_id"], "xsec_token": rf["xsec_token"]}]
-                else:
-                    d = await client.notes_by_creator(acc_sec_uid, xsec_token=rf["xsec_token"])
-                    for it in (d.get("notes") or [])[:self.cfg.engine.comment_recent_works]:
-                        b = parse_note_brief(it)
-                        if b:
-                            notes.append({"note_id": b["note_id"],
-                                          "xsec_token": b.get("xsec_token", "")})
-                for nt in notes:
-                    try:
-                        d = await client.note_comments(nt["note_id"], xsec_token=nt["xsec_token"])
-                        rawc = d.get("comments") or []
-                    except Exception:
-                        continue
-                    for rc in flatten_xhs_comments(rawc):
-                        c = parse_xhs_comment(rc)
-                        if not c or not c.get("comment_id"):
-                            continue
-                        if c.get("user_nickname") and c["user_nickname"] == acc_nick:
-                            continue   # 不回复自己
-                        cands.append({"aweme_id": nt["note_id"],
-                                      "xsec_token": nt["xsec_token"],
-                                      "target_comment_id": c["comment_id"],
-                                      "target_nick": c.get("user_nickname", ""),
-                                      "ctx": {"nick": c.get("user_nickname", "")},
-                                      "source_text": c.get("text", "")})
-            return cands, ""
-        # ── 快手:浏览器自动化(拦截 GraphQL,与抖音同范式)──
-        if platform == "kuaishou":
-            if mode == "auto_comment":
-                if kind == "keyword":
-                    return [], "快手暂不支持关键词发现,请用「创作者」模式指定博主"
-                items, _author, err = await fetch_ks_videos(
-                    self.browser, identity, rf["sec_uid"], set(), max_scrolls=4,
-                    block_media=self.cfg.engine.block_media_resources)
-                for feed in items[:self.cfg.engine.comment_recent_works]:
-                    aw = parse_ks_feed(feed)
-                    if aw:
-                        cands.append({"aweme_id": aw.aweme_id, "xsec_token": "",
-                                      "target_comment_id": "", "target_nick": "",
-                                      "ctx": {}, "source_text": aw.desc})
-                return cands, err
-            # auto_reply 快手:回复自己作品评论
-            works = []
-            if rf["target_kind"] == "work" and rf["aweme_id"]:
-                works = [(rf["aweme_id"], "")]
-            else:
-                items, _a, err = await fetch_ks_videos(
-                    self.browser, identity, acc_sec_uid, set(), max_scrolls=4,
-                    block_media=self.cfg.engine.block_media_resources)
-                for feed in items[:self.cfg.engine.comment_recent_works]:
-                    aw = parse_ks_feed(feed)
-                    if aw:
-                        works.append((aw.aweme_id, aw.desc))
-            for pid, _desc in works:
-                raw, _e = await fetch_ks_comments(
-                    self.browser, identity, pid, set(),
-                    max_scrolls=self.cfg.engine.comment_max_scrolls,
-                    block_media=self.cfg.engine.block_media_resources)
-                for rc in flatten_ks_comments(raw):
-                    c = parse_ks_comment(rc)
-                    if not c or not c.get("comment_id"):
-                        continue
-                    if c.get("user_nickname") and c["user_nickname"] == acc_nick:
-                        continue
-                    cands.append({"aweme_id": pid, "xsec_token": "",
-                                  "target_comment_id": c["comment_id"],
-                                  "target_nick": c.get("user_nickname", ""),
-                                  "ctx": {"nick": c.get("user_nickname", "")},
-                                  "source_text": c.get("text", "")})
-            return cands, ""
-        # ── 抖音:浏览器自动化(发现仍用拦截抓取)──
-        if mode == "auto_comment":
-            if kind == "keyword":
-                return [], "抖音暂不支持关键词发现,请用「创作者」模式指定博主"
-            items, _author, err = await fetch_videos(
-                self.browser, identity, rf["sec_uid"], set(), max_scrolls=4,
-                block_media=self.cfg.engine.block_media_resources)
-            for it in items[:self.cfg.engine.comment_recent_works]:
-                aid = str(it.get("aweme_id") or "")
-                if aid:
-                    cands.append({"aweme_id": aid, "xsec_token": "",
-                                  "target_comment_id": "", "target_nick": "",
-                                  "ctx": {}, "source_text": it.get("desc", "")})
-            return cands, err
-        # auto_reply 抖音:回复自己作品评论
-        works = []
-        if rf["target_kind"] == "work" and rf["aweme_id"]:
-            works = [(rf["aweme_id"], "")]
-        else:
-            items, _a, err = await fetch_videos(
-                self.browser, identity, acc_sec_uid, set(), max_scrolls=4,
-                block_media=self.cfg.engine.block_media_resources)
-            for it in items[:self.cfg.engine.comment_recent_works]:
-                aid = str(it.get("aweme_id") or "")
-                if aid:
-                    works.append((aid, it.get("desc", "")))
-        for aid, _desc in works:
-            raw, _e = await fetch_comments(self.browser, identity, aid, set(),
-                                           max_scrolls=self.cfg.engine.comment_max_scrolls,
-                                           block_media=self.cfg.engine.block_media_resources)
-            for rc in raw:
-                c = parse_comment(rc)
-                if not c or not c.get("comment_id"):
-                    continue
-                if c.get("user_nickname") and c["user_nickname"] == acc_nick:
-                    continue
-                cands.append({"aweme_id": aid, "xsec_token": "",
-                              "target_comment_id": c["comment_id"],
-                              "target_nick": c.get("user_nickname", ""),
-                              "ctx": {"nick": c.get("user_nickname", "")},
-                              "source_text": c.get("text", "")})
-        return cands, ""
-
-    async def _process_comment_tasks(self):
-        if not self._in_active_window():
-            return                                    # 夜间静默:写操作暂停,到点自然继续
-        now = datetime.utcnow()
-        hcap = self.cfg.engine.comment_hourly_cap_per_account
-        due = []
-        with get_session() as s:
-            tasks = s.exec(select(CommentTask).where(CommentTask.status == "pending")).all()
-            for t in tasks:
-                if t.scheduled_at is None or t.scheduled_at <= now:
-                    due.append((t.id, t.account_id))
-        seen_acct = set()
-        for tid, aid in due:
-            # 同一轮每账号最多执行一条,且尊重全局最小间隔 + 每小时配额(其余下轮再发)
-            if aid in seen_acct or not self._acct_gap_ok(aid):
-                continue
-            if hcap > 0 and self._acct_hour_comment_count(aid) >= hcap:
-                continue
-            seen_acct.add(aid)
-            try:
-                await self.execute_comment_task(tid)
-            except Exception as e:
-                log.warning("评论任务 %s 执行异常: %s", tid, e)
-
-    # ── 本账号写操作队列(取关/回关/发私信)──
-    def _action_gap_ok(self, account_id, gap: int) -> bool:
-        """距该账号上一次成功写操作是否已超过最小间隔(防同账号连发)。
-        实际间隔取「任务级 min_gap」与「全局 action_min_gap_seconds」的较大者。"""
-        if not account_id:
-            return True
-        gap = max(gap, self.cfg.engine.action_min_gap_seconds)
-        if gap <= 0:
-            return True
-        with get_session() as s:
-            rows = s.exec(select(AccountActionTask.done_at)
-                          .where(AccountActionTask.account_id == account_id)
-                          .where(AccountActionTask.status == "done")).all()
-        last = max([d for d in rows if d] or [None])
-        return last is None or (datetime.utcnow() - last).total_seconds() >= gap
-
-    def _action_count_since(self, account_id, since: datetime) -> int:
-        """该账号自 since 起已成功执行的写操作数(用于每日/每小时上限)。"""
-        if not account_id:
-            return 0
-        with get_session() as s:
-            return len(s.exec(select(AccountActionTask.id)
-                              .where(AccountActionTask.account_id == account_id)
-                              .where(AccountActionTask.status == "done")
-                              .where(AccountActionTask.done_at >= since)).all())
-
-    def _action_cap_ok(self, account_id) -> bool:
-        """写操作是否还在每日 / 每小时配额内(关注取关是封号重灾区,双重限流)。"""
-        dcap = self.cfg.engine.action_daily_cap_per_account
-        hcap = self.cfg.engine.action_hourly_cap_per_account
-        if dcap > 0 and self._action_count_since(account_id, self._today_start()) >= dcap:
-            return False
-        if hcap > 0 and self._action_count_since(account_id, self._hour_ago()) >= hcap:
-            return False
+        task.add_done_callback(done)
         return True
 
-    async def _process_action_tasks(self):
-        if not self._in_active_window():
-            return                                    # 夜间静默:写操作暂停,到点自然继续
-        now = datetime.utcnow()
-        due = []
-        with get_session() as s:
-            tasks = s.exec(select(AccountActionTask).where(
-                AccountActionTask.status == "pending")).all()
-            for t in tasks:
-                if t.scheduled_at is None or t.scheduled_at <= now:
-                    due.append((t.id, t.account_id, t.min_gap_seconds))
-        seen_acct = set()
-        for tid, aid, gap in due:
-            # 同账号每轮最多执行一条,尊重最小间隔 + 每日/每小时配额(其余下轮再发)
-            if aid in seen_acct or not self._action_gap_ok(aid, gap):
-                continue
-            if not self._action_cap_ok(aid):
-                continue
-            seen_acct.add(aid)
+    async def cancel_collection_job(self, job_id: int, *, timeout: float = 2.0) -> bool:
+        """立即中断执行中的采集协程（或清理孤立 running 记录），落库为已取消并释放队列槽位。"""
+        task = self._collection_tasks.get(job_id)
+        if task is not None and not task.done():
+            task.cancel()
             try:
-                await self.execute_action_task(tid)
-            except Exception as e:
-                log.warning("写操作任务 %s 执行异常: %s", tid, e)
-
-    async def execute_action_task(self, task_id: int) -> dict:
-        if task_id in self._actioning:
-            return {"ok": False, "error": "正在执行中"}
-        self._actioning.add(task_id)
-        try:
-            with get_session() as s:
-                t = s.get(AccountActionTask, task_id)
-                account_id = t.account_id if t else None
-            async with self._account_guard(account_id, fallback_key=f"act:{task_id}"):
-                return await self._execute_action_task_locked(task_id)
-        finally:
-            self._actioning.discard(task_id)
-
-    async def _execute_action_task_locked(self, task_id: int) -> dict:
+                await asyncio.wait({task}, timeout=max(0.1, float(timeout)))
+            except Exception:
+                pass
+        self._collection_tasks.pop(job_id, None)
+        progress_hub.unregister_cancel(f"collection:{job_id}")
+        canceled_now = False
+        canceled_job = None
         with get_session() as s:
-            t = s.get(AccountActionTask, task_id)
-            if not t or t.status != "pending":
-                return {"ok": False, "error": "任务不可执行"}
-            acc = s.get(DouyinAccount, t.account_id) if t.account_id else None
-            if not acc:
-                t.status = "failed"; t.error = "绑定账号不存在(可能已删除/重登成新号)"
-                s.add(t); s.commit()
-                return {"ok": False, "error": "account_missing"}
-            if self._proxy_bad(acc):
-                t.status = "failed"; t.error = "账号代理不可用(proxy bad)"
-                s.add(t); s.commit()
-                return {"ok": False, "error": "proxy bad"}
-            action = t.action
-            target_uid, target_sec_uid, content = t.target_uid, t.target_sec_uid, t.content
-            platform = t.platform
-            # 抖音发私信优先走无头 API(imapi/send):取会话的 short_id+ticket
-            dm_conv_id, dm_short_id, dm_ticket = t.conv_id, "", ""
-            if action == "send_dm" and platform == "douyin" and t.conv_id:
-                _conv = s.exec(select(DmConversation).where(
-                    DmConversation.account_id == t.account_id,
-                    DmConversation.conv_id == t.conv_id)).first()
-                if _conv:
-                    dm_short_id, dm_ticket = _conv.conv_short_id, _conv.ticket
-            # commit 会 expire 本 session 内的实例,先把所需原语取出来再 commit
-            identity = self.browser.identity_for(acc)
-            t.status = "doing"; t.method = "browser"; t.error = ""
-            s.add(t); s.commit()
+            job = s.get(KeywordCollectionJob, job_id)
+            if job and job.status in {"pending", "running"}:
+                job.cancel_requested = True
+                job.status = "canceled"
+                job.current_step = "已取消"
+                job.finished_at = job.finished_at or datetime.utcnow()
+                s.add(job)
+                s.commit()
+                self._log_collection_operation(job, "canceled", "canceled", "用户取消任务")
+                canceled_now = True
+                canceled_job = job
+            elif job and job.status == "canceled":
+                canceled_now = True
+                canceled_job = job
+        if canceled_job is not None:
+            self._sync_collection_hub(canceled_job, status="canceled", step="已取消", immediate=True)
+        if self._running and len(self._collection_tasks) < self._collection_concurrency():
+            try:
+                asyncio.create_task(self._process_collection_jobs())
+            except RuntimeError:
+                pass
+        return canceled_now
 
-        try:
-            if action == "follow":
-                ok, err = await do_follow(self.browser, identity, platform,
-                                          target_uid, target_sec_uid)
-            elif action == "unfollow":
-                ok, err = await do_follow(self.browser, identity, platform,
-                                          target_uid, target_sec_uid, unfollow=True)
-            elif action == "send_dm":
-                # 抖音:有会话信息就走无头 API 发送;失败或缺信息再回退 UI 自动化
-                if platform == "douyin" and dm_conv_id and dm_short_id and dm_ticket:
-                    ok, err = await send_dm_api(self.browser, identity, dm_conv_id,
-                                                dm_short_id, dm_ticket, content)
-                    if not ok:
-                        ok, err = await send_dm(self.browser, identity, platform,
-                                                target_uid, target_sec_uid, content)
-                else:
-                    ok, err = await send_dm(self.browser, identity, platform,
-                                            target_uid, target_sec_uid, content)
-            else:
-                ok, err = False, f"未知动作 {action}"
-        except Exception as e:
-            ok, err = False, f"{e!r}"
-
+    async def _process_collection_jobs(self) -> None:
+        limit = self._collection_concurrency()
+        active_job_ids = set(self._collection_tasks.keys())
         with get_session() as s:
-            t = s.get(AccountActionTask, task_id)
-            if t:
-                t.status = "done" if ok else "failed"
-                t.error = "" if ok else err
-                t.result = "ok" if ok else ""
-                t.done_at = datetime.utcnow()
-                s.add(t); s.commit()
-                if ok and action in ("follow", "unfollow"):
-                    # 同一个人可能同时有两行:关注列表(following)+ 粉丝列表(fan)。
-                    # 两行都要维护 —— 回关是在粉丝列表点的,只动 following 行的话
-                    # 粉丝列表那行 is_following 还是 0,界面继续显示「未关注」。
-                    def _edge(direction: str):
-                        return s.exec(select(FollowEdge).where(
-                            FollowEdge.account_id == t.account_id,
-                            FollowEdge.platform == t.platform,
-                            FollowEdge.direction == direction,
-                            FollowEdge.uid == target_uid)).first()
-
-                    edge, fan = _edge("following"), _edge("fan")
-                    if action == "unfollow":
-                        # 关注列表按 direction 取行,不看 is_following,
-                        # 只翻标记的话取关成功后这人还挂在列表里。
-                        if edge:
-                            s.delete(edge)
-                        if fan:      # ta 还关注我,但已不再互关
-                            fan.is_following = False
-                            fan.is_mutual = False
-                            s.add(fan)
+            running_rows = s.exec(
+                select(KeywordCollectionJob).where(KeywordCollectionJob.status == "running")
+            ).all()
+            # 仅把不在内存运行集合里的 running 记录视为异常退出的孤儿任务，避免并发采集时误重置。
+            orphans = [row for row in running_rows if row.id not in active_job_ids]
+            if orphans:
+                now_utc = datetime.utcnow()
+                for orphan in orphans:
+                    if orphan.cancel_requested:
+                        orphan.status = "canceled"
+                        orphan.current_step = "已取消"
+                        orphan.finished_at = orphan.finished_at or now_utc
                     else:
-                        if edge:
-                            edge.is_following = True
-                            s.add(edge)
-                        else:        # 回关的人本来不在关注列表里,补一行
-                            s.add(FollowEdge(
-                                platform=t.platform, account_id=t.account_id,
-                                direction="following", uid=target_uid,
-                                sec_uid=target_sec_uid, nickname=t.target_nick,
-                                avatar=fan.avatar if fan else "",
-                                signature=fan.signature if fan else "",
-                                is_following=True, is_mutual=bool(fan),
-                                fetched_at=datetime.utcnow()))
-                        if fan:      # 回关 ta = 互关
-                            fan.is_following = True
-                            fan.is_mutual = True
-                            s.add(fan)
-                    s.commit()
-        return {"ok": ok, "error": "" if ok else err}
+                        orphan.status = "pending"
+                        orphan.current_step = "等待继续"
+                        orphan.finished_at = None
+                    s.add(orphan)
+                s.commit()
+            if len(self._collection_tasks) >= limit:
+                return
+            busy_accounts = {
+                int(row.account_id)
+                for row in running_rows
+                if row.id in active_job_ids and row.account_id
+            }
+            if active_job_ids:
+                for active_id in active_job_ids:
+                    active_row = s.get(KeywordCollectionJob, active_id)
+                    if active_row and active_row.account_id:
+                        busy_accounts.add(int(active_row.account_id))
+            jobs = s.exec(
+                select(KeywordCollectionJob)
+                .where(KeywordCollectionJob.status == "pending")
+                .where(KeywordCollectionJob.cancel_requested == False)  # noqa:E712
+                .where(or_(KeywordCollectionJob.next_allowed_at == None,  # noqa:E711
+                           KeywordCollectionJob.next_allowed_at <= datetime.utcnow()))
+                .order_by(KeywordCollectionJob.created_at)
+            ).all()
+        from app.services.login_sessions import has_active_open_browser
 
-    async def execute_comment_task(self, task_id: int) -> dict:
-        if task_id in self._commenting:
-            return {"ok": False, "error": "正在执行中"}
-        self._commenting.add(task_id)
-        try:
-            with get_session() as s:
-                t = s.get(CommentTask, task_id)
-                account_id = t.account_id if t else None
-            async with self._account_guard(account_id, fallback_key=f"cmt:{task_id}"):
-                return await self._execute_comment_task_locked(task_id)
-        finally:
-            self._commenting.discard(task_id)
+        for job in jobs:
+            if len(self._collection_tasks) >= limit:
+                break
+            if job.id in self._collection_tasks:
+                continue
+            if job.account_id and int(job.account_id) in busy_accounts:
+                continue
+            if job.account_id and (
+                await has_active_open_browser(job.account_id)
+                or self.browser.lock_for(f"acc:{job.account_id}").locked()
+            ):
+                continue
+            decision = self.risk.preflight(job.account_id, OperationKind.READ_HEAVY)
+            if not decision.allowed and decision.signal != "account_missing":
+                continue
+            # A held account must not block later jobs on healthy accounts.
+            if self.enqueue_collection_job(job.id):
+                if job.account_id:
+                    busy_accounts.add(int(job.account_id))
 
-    async def _execute_comment_task_locked(self, task_id: int) -> dict:
+    async def run_collection_job(self, job_id: int) -> dict:
+        """执行一个持久化关键词任务，并维护可恢复的状态机。"""
+        started_clock = time.monotonic()
         with get_session() as s:
-            t = s.get(CommentTask, task_id)
-            if not t:
+            job = s.get(KeywordCollectionJob, job_id)
+            if not job:
                 return {"ok": False, "error": "任务不存在"}
-            if t.status not in ("pending",):
-                return {"ok": False, "error": f"任务状态为 {t.status}"}
-            # 执行前再查一次每日上限(生成到执行之间可能已超额)
-            cap = self.cfg.engine.comment_daily_cap_per_account
-            if cap > 0 and self._acct_today_count(s, t.account_id) >= cap:
-                t.status = "canceled"; t.error = "已达账号每日评论上限"
-                s.add(t); s.commit()
-                return {"ok": False, "error": "已达每日上限"}
-            platform = t.platform
-            aweme_id, xsec_token = t.aweme_id, t.xsec_token
-            target_cid, target_nick = t.target_comment_id, t.target_nick
-            content = t.content
-            acc = s.get(DouyinAccount, t.account_id) if t.account_id else None
-            # 写操作必须有登录账号:绑定账号不存在(被删/重登成新号)时直接失败,
-            # 绝不退回匿名 profile(那会开一个未登录窗口,看着像"发了"其实没登录)
-            if not acc:
-                t.status = "failed"
-                t.error = "绑定的账号不存在(可能已删除或重登成了新账号),请编辑规则重新选择账号"
-                s.add(t); s.commit()
-                return {"ok": False, "error": "account_missing"}
-            if self._proxy_bad(acc):
-                t.status = "failed"; t.error = "账号代理不可用(proxy bad)"
-                s.add(t); s.commit()
-                return {"ok": False, "error": "proxy bad"}
-            state = acc.storage_state or ""
-            proxy = acc.proxy or ""
-            identity = self.browser.identity_for(acc)
-            t.status = "doing"; t.error = ""
-            s.add(t); s.commit()
+            if job.cancel_requested or job.status == "canceled":
+                job.status = "canceled"
+                job.current_step = "已取消"
+                job.finished_at = datetime.utcnow()
+                s.add(job); s.commit()
+                self._log_collection_operation(job, "canceled", "canceled")
+                return {"ok": True, "canceled": True}
+            if job.status != "pending":
+                return {"ok": False, "error": f"任务状态为 {job.status}，请先通过重试入口重新排队"}
+            if job.next_allowed_at and job.next_allowed_at > datetime.utcnow():
+                return {"ok": True, "deferred": True,
+                        "reason": job.blocked_reason or "等待执行间隔",
+                        "next_allowed_at": job.next_allowed_at.isoformat() + "Z"}
+            requires_account = not (
+                job.platform == "shipinhao"
+                and job.source_type in {"keyword", "creator"}
+            )
+            account = s.get(DouyinAccount, job.account_id) if job.account_id else None
+            if (
+                account is not None
+                and job.source_type in {"keyword", "creator"}
+                and str(account.account_role or "hybrid").strip().lower() == "publish"
+            ):
+                job.status = "failed"
+                job.current_step = "执行失败"
+                job.error = "账号角色设为「发布主号 (publish)」，已拦截外部关键词/竞品采集"
+                job.error_count += 1
+                job.finished_at = datetime.utcnow()
+                s.add(job); s.commit()
+                self._log_collection_operation(job, "failed", "failed", job.error)
+                return {"ok": False, "error": job.error}
+            if requires_account and (
+                not account or account.platform != job.platform
+                or account.status != "active" or not account.storage_state
+            ):
+                job.status = "failed"
+                job.current_step = "执行失败"
+                job.error = "所选账号不存在、登录态失效或平台不匹配"
+                job.error_count += 1
+                job.finished_at = datetime.utcnow()
+                s.add(job); s.commit()
+                self._log_collection_operation(job, "failed", "failed", job.error)
+                return {"ok": False, "error": job.error}
+            account_id = (
+                account.id
+                if (account is not None and account.platform == job.platform
+                    and (requires_account or (account.status == "active" and account.storage_state)))
+                else 0
+            )
 
-        ok, result, err, method = False, "", "", ""
+        decision = self.risk.preflight(account_id, OperationKind.READ_HEAVY)
+        if not decision.allowed:
+            with get_session() as s:
+                job = s.get(KeywordCollectionJob, job_id)
+                if job and job.status == "pending":
+                    job.current_step = (
+                        "等待人工验证（请前往风控中心解除）"
+                        if decision.signal == "manual_review_required"
+                        else "等待账号读取冷却"
+                    )
+                    job.blocked_reason = decision.reason
+                    job.blocked_signal = decision.signal or self._blocked_signal(
+                        decision.reason)
+                    job.blocked_operation = OperationKind.READ_HEAVY.value
+                    job.blocked_at = datetime.utcnow()
+                    job.next_allowed_at = decision.next_allowed_at
+                    s.add(job); s.commit()
+                    self._log_collection_operation(
+                        job, "deferred", "blocked", decision.reason,
+                        risk_signal=decision.signal)
+                    self._sync_collection_hub(
+                        job, status="blocked", step=job.current_step,
+                        error=decision.reason, next_allowed_at=decision.next_allowed_at,
+                        immediate=True)
+            return {"ok": True, "deferred": True, "reason": decision.reason,
+                    "signal": decision.signal,
+                    "next_allowed_at": (decision.next_allowed_at.isoformat()
+                                        if decision.next_allowed_at else None)}
+
         try:
-            if platform == "xhs":
-                method = "api"
-                client = self._xhs_client(state, proxy)
-                if client is None:
-                    err = "账号登录态缺少 a1,请重新扫码登录"
+            async with self._operation_guard(account_id, OperationKind.READ_HEAVY):
+                decision = self.risk.preflight(account_id, OperationKind.READ_HEAVY)
+                if not decision.allowed:
+                    with get_session() as s:
+                        job = s.get(KeywordCollectionJob, job_id)
+                        if job and job.status == "pending":
+                            job.current_step = (
+                                "等待人工验证（请前往风控中心解除）"
+                                if decision.signal == "manual_review_required"
+                                else "等待账号读取冷却"
+                            )
+                            job.blocked_reason = decision.reason
+                            job.blocked_signal = decision.signal or self._blocked_signal(
+                                decision.reason)
+                            job.blocked_operation = OperationKind.READ_HEAVY.value
+                            job.blocked_at = datetime.utcnow()
+                            job.next_allowed_at = decision.next_allowed_at
+                            s.add(job); s.commit()
+                            self._log_collection_operation(
+                                job, "deferred", "blocked", decision.reason,
+                                risk_signal=decision.signal)
+                            self._sync_collection_hub(
+                                job, status="blocked", step=job.current_step,
+                                error=decision.reason, next_allowed_at=decision.next_allowed_at,
+                                immediate=True)
+                    return {"ok": True, "deferred": True,
+                            "reason": decision.reason, "signal": decision.signal,
+                            "next_allowed_at": (decision.next_allowed_at.isoformat()
+                                                if decision.next_allowed_at else None)}
+                with get_session() as s:
+                    job = s.get(KeywordCollectionJob, job_id)
+                    if not job:
+                        return {"ok": False, "error": "任务不存在"}
+                    if job.status != "pending" or job.cancel_requested:
+                        return {"ok": False, "error": "任务状态已变化，停止执行"}
+                    if job.next_allowed_at and job.next_allowed_at > datetime.utcnow():
+                        return {"ok": True, "deferred": True,
+                                "reason": job.blocked_reason or "等待执行间隔"}
+                    job.status = "running"
+                    job.current_step = "准备搜索"
+                    self._clear_row_block(job)
+                    job.error = ""
+                    job.error_count = 0
+                    job.started_at = job.started_at or datetime.utcnow()
+                    job.finished_at = None
+                    s.add(job); s.commit()
+                    account = s.get(DouyinAccount, account_id) if account_id else None
+                    self._log_collection_operation(job, "started", "running")
+                    self._sync_collection_hub(job, status="running", step="准备搜索", immediate=True)
+                result = await self.keyword_collector.run(job_id, account)
+
+            with get_session() as s:
+                job = s.get(KeywordCollectionJob, job_id)
+                if not job:
+                    return {"ok": False, "error": "任务不存在"}
+                if result.get("canceled") or job.cancel_requested:
+                    job.status = "canceled"
+                    job.current_step = "已取消"
+                elif job.error_count and job.content_count:
+                    job.status = "partial"
+                    job.current_step = "完成，部分内容有错误"
+                elif job.error_count and not job.content_count:
+                    job.status = "failed"
+                    job.current_step = "执行失败"
                 else:
-                    d = await client.post_comment(aweme_id, content, xsec_token=xsec_token,
-                                                  target_comment_id=target_cid)
-                    cid = (d.get("comment") or {}).get("id") if isinstance(d, dict) else ""
-                    ok, result = True, (cid or "ok")
-            elif platform == "kuaishou":
-                method = "browser"
-                ok, err = await post_ks_comment(
-                    self.browser, identity, aweme_id, content,
-                    reply_to_text=target_nick if target_cid else "",
-                    headed=self.cfg.engine.comment_browser_headed)
-                result = "ok" if ok else ""
-            elif platform == "shipinhao":
-                # 视频号只能回复自己作品的评论(助手端无法主动去别人作品下评论)
-                method = "browser"
-                ok, err = await post_channels_comment(
-                    self.browser, identity, aweme_id, content,
-                    reply_to_text=target_nick if target_cid else "",
-                    headed=self.cfg.engine.comment_browser_headed)
-                result = "ok" if ok else ""
+                    job.status = "done"
+                    job.current_step = "已完成"
+                job.finished_at = datetime.utcnow()
+                s.add(job); s.commit()
+                status = job.status
+                job_error = job.error or ""
+                log_job = job
+            category, signal = classify_platform_error(job_error)
+            if job_error and category in {
+                    RiskCategory.RISK, RiskCategory.AUTH, RiskCategory.NETWORK}:
+                # 即使已经采到部分结果，验证码/登录态/网络异常也属于本次读取失败；
+                # 不能再记 success，否则会立即放行下一次重读并覆盖风险信号。
+                failure = self.risk.record_failure(
+                    account_id, OperationKind.READ_HEAVY, job_error)
+                if category == RiskCategory.RISK and self.risk._cooldown_active():
+                    manual_hold = bool(
+                        self.risk._cooldown_active()
+                        and self.risk._needs_manual_review(job_error, signal)
+                    )
+                    with get_session() as s:
+                        deferred_job = s.get(KeywordCollectionJob, job_id)
+                        if deferred_job and deferred_job.status not in {"canceled", "done"}:
+                            deferred_job.status = "pending"
+                            deferred_job.current_step = (
+                                "等待人工验证（请点「打开验证页」处理，或在风控中心解除）"
+                                if manual_hold else "API 风控冷却，等待重试"
+                            )
+                            deferred_job.blocked_reason = job_error
+                            deferred_job.blocked_signal = (
+                                "manual_review_required" if manual_hold else signal
+                            )
+                            deferred_job.blocked_operation = OperationKind.READ_HEAVY.value
+                            deferred_job.blocked_at = datetime.utcnow()
+                            deferred_job.next_allowed_at = failure.next_allowed_at
+                            deferred_job.finished_at = None
+                            s.add(deferred_job); s.commit()
+                            self._log_collection_operation(
+                                deferred_job, "deferred", "pending", job_error,
+                                risk_signal=signal,
+                                duration_ms=int((time.monotonic() - started_clock) * 1000))
+                            self._sync_collection_hub(
+                                deferred_job,
+                                status="blocked",
+                                step=deferred_job.current_step,
+                                error=job_error,
+                                next_allowed_at=failure.next_allowed_at,
+                                immediate=True,
+                            )
+                    return {
+                        "ok": True, "deferred": True, "status": "pending",
+                        "reason": job_error, "signal": signal,
+                        "next_allowed_at": (failure.next_allowed_at.isoformat()
+                                            if failure.next_allowed_at else None),
+                        **result,
+                    }
+            elif status in {"done", "partial"}:
+                self.risk.record_success(account_id, OperationKind.READ_HEAVY)
+                self._stamp_active(account_id)
             else:
-                method = "browser"
-                ok, err = await post_comment_browser(
-                    self.browser, identity, aweme_id, content,
-                    reply_to_text=target_nick if target_cid else "",
-                    headed=self.cfg.engine.comment_browser_headed)
-                result = "ok" if ok else ""
-        except Exception as e:
-            ok, err = False, repr(e)
-
-        with get_session() as s:
-            t = s.get(CommentTask, task_id)
-            if t:
-                t.status = "done" if ok else "failed"
-                t.result = result
-                t.error = "" if ok else err
-                t.method = method
-                t.done_at = datetime.utcnow() if ok else t.done_at
-                s.add(t); s.commit()
-        if ok:
-            log.info("评论任务 %s 已发送(%s,作品 %s)", task_id, method, aweme_id)
-        else:
-            log.info("评论任务 %s 失败: %s", task_id, err)
-        return {"ok": ok, "error": err}
-
-    async def _notify_comments(self, target_name: str, work_desc: str, comments: list):
-        with get_session() as s:
-            chans = s.exec(select(NotificationChannel)
-                           .where(NotificationChannel.enabled == True)).all()  # noqa: E712
-            channels = [{"type": c.type, "config": _loads(c.config)} for c in chans]
-        if not channels:
-            return
-        title = f"评论监控 · {target_name} 有 {len(comments)} 条新评论"
-        head = (work_desc or "")[:20]
-        lines = [f"作品:{head}"]
-        for c in comments[:6]:
-            lines.append(f"· {c['user_nickname']}: {c['text'][:40]}")
-        if len(comments) > 6:
-            lines.append(f"… 等共 {len(comments)} 条")
-        try:
-            await notify_all(channels, title, "\n".join(lines))
-        except Exception as e:
-            log.warning("评论通知失败: %s", e)
-
-    async def _notify_new(self, target_name: str, awemes: list):
-        """有新作品时推送到所有启用的通知渠道。"""
-        with get_session() as s:
-            chans = s.exec(select(NotificationChannel)
-                           .where(NotificationChannel.enabled == True)).all()  # noqa: E712
-            channels = [{"type": c.type, "config": _loads(c.config)} for c in chans]
-        if not channels:
-            return
-        title = f"作品监控 · {target_name} 新增 {len(awemes)} 个作品"
-        lines = []
-        for aw in awemes[:6]:
-            tag = "图集" if aw.media_type == "images" else "视频"
-            lines.append(f"· [{tag}] {(aw.desc or aw.aweme_id)[:30]}")
-        if len(awemes) > 6:
-            lines.append(f"… 等共 {len(awemes)} 个")
-        try:
-            await notify_all(channels, title, "\n".join(lines))
-        except Exception as e:
-            log.warning("通知发送失败: %s", e)
-
-    async def _download(self, record_id: int, aweme, base_dir: str = "", proxy: str = ""):
-        async with self._sem:
+                self.risk.record_failure(account_id, OperationKind.READ_HEAVY,
+                                         "关键词采集未取得结果")
+            self._log_collection_operation(
+                log_job, "completed" if status in {"done", "partial"} else "failed",
+                status, job_error,
+                duration_ms=int((time.monotonic() - started_clock) * 1000))
+            self._sync_collection_hub(log_job, status=status, error=job_error, immediate=True)
+            progress_hub.unregister_cancel(f"collection:{job_id}")
+            return {"ok": status in {"done", "partial"}, "status": status, **result}
+        except asyncio.CancelledError:
             with get_session() as s:
-                rec = s.get(ContentRecord, record_id)
-                if rec:
-                    rec.download_status = "downloading"
-                    s.add(rec); s.commit()
-            ok, path, err = await self.downloader.download_aweme(
-                aweme, base_dir, self._dl_proxy(proxy))
+                job = s.get(KeywordCollectionJob, job_id)
+                if job and job.status == "running":
+                    if job.cancel_requested:
+                        job.status = "canceled"
+                        job.current_step = "已取消"
+                        job.finished_at = datetime.utcnow()
+                    else:
+                        job.status = "pending"
+                        job.current_step = "服务停止，等待恢复"
+                    s.add(job); s.commit()
+                    self._log_collection_operation(
+                        job, "canceled" if job.status == "canceled" else "deferred",
+                        job.status, job.current_step,
+                        duration_ms=int((time.monotonic() - started_clock) * 1000))
+                    self._sync_collection_hub(job, status=job.status, step=job.current_step, immediate=True)
+            progress_hub.unregister_cancel(f"collection:{job_id}")
+            raise
+        except Exception as exc:
+            self.risk.record_failure(account_id, OperationKind.READ_HEAVY, exc)
             with get_session() as s:
-                rec = s.get(ContentRecord, record_id)
-                if rec:
-                    rec.download_status = "done" if ok else "failed"
-                    rec.local_path = path
-                    rec.error = err
-                    s.add(rec); s.commit()
+                job = s.get(KeywordCollectionJob, job_id)
+                if job:
+                    job.error_count += 1
+                    job.error = (job.error + "\n" if job.error else "") + str(exc)[:500]
+                    job.status = "partial" if job.content_count else "failed"
+                    job.current_step = "异常中止"
+                    job.finished_at = datetime.utcnow()
+                    s.add(job); s.commit()
+                    self._log_collection_operation(
+                        job, "failed", job.status, str(exc),
+                        duration_ms=int((time.monotonic() - started_clock) * 1000))
+                    self._sync_collection_hub(job, status=job.status, step="异常中止", error=str(exc), immediate=True)
+            progress_hub.unregister_cancel(f"collection:{job_id}")
+            return {"ok": False, "error": str(exc)}
 
-    # ── 失败重试 ──
-    def _rebuild_aweme(self, rec: ContentRecord, author_name: str) -> Aweme:
-        aw = Aweme(aweme_id=rec.aweme_id, desc=rec.desc, create_time=rec.create_time,
-                   author_name=author_name, media_type=rec.media_type)
-        aw.platform = rec.platform or "douyin"
-        for m in _loads(rec.media_json) if rec.media_json else []:
-            aw.medias.append(MediaItem(url=m["url"], kind=m.get("kind", "video"),
-                                       ext=m.get("ext", "mp4"), index=m.get("index", 0)))
-        return aw
-
-    async def retry_download(self, record_id: int) -> dict:
-        """重新下载某条作品(用入库时存下的媒体直链;直链可能过期则需重抓目标)。
-        小红书:若当初连详情都没拿到(无媒体快照),这里会用 xsec_token 重新拉一次详情。"""
-        with get_session() as s:
-            rec = s.get(ContentRecord, record_id)
-            if not rec:
-                return {"ok": False, "error": "记录不存在"}
-            t = s.get(MonitorTarget, rec.target_id)
-            base_dir = (t.download_dir if t else "") or get_setting(
-                "download_dir", self.cfg.engine.media_dir)
-            author_name = (t.nickname if t else "") or ""
-            platform = rec.platform or "douyin"
-            note_id = rec.aweme_id
-            note_tok = rec.xsec_token or ""
-            kind = (t.target_kind if t else "creator")
-            acc_state = ""
-            acc_proxy = ""
-            if t and t.account_id:
-                acc = s.get(DouyinAccount, t.account_id)
-                if acc:
-                    acc_state = acc.storage_state or ""
-                    acc_proxy = acc.proxy or ""
-            media_json = rec.media_json
-            aw = self._rebuild_aweme(rec, author_name)
-            rec.download_status = "downloading"
-            rec.retry_count = (rec.retry_count or 0) + 1
-            s.add(rec); s.commit()
-
-        # 小红书:无媒体快照时,重新拉详情补齐媒体直链
-        if platform == "xhs" and (not media_json or not aw.medias):
-            client = self._xhs_client(acc_state, acc_proxy)
-            derr = "" if client else "账号登录态缺少 a1,请重新扫码登录"
-            card = {}
-            if client:
+    @staticmethod
+    def _log_collection_operation(job: KeywordCollectionJob, action: str,
+                                  status: str, detail: str = "", *,
+                                  risk_signal: str = "",
+                                  duration_ms: int = 0) -> None:
+        try:
+            if job.source_type == "keyword":
                 try:
-                    card = await client.note_detail(
-                        note_id, xsec_token=note_tok,
-                        xsec_source="pc_search" if kind == "keyword" else "pc_feed")
-                except Exception as e:
-                    derr = str(e)
-            aw2 = parse_note_detail(card or {}, {"note_id": note_id}) if card else None
-            if aw2 and aw2.medias:
-                aw = aw2
-                with get_session() as s:
-                    rec = s.get(ContentRecord, record_id)
-                    if rec:
-                        rec.media_type = aw.media_type
-                        rec.create_time = aw.create_time or rec.create_time
-                        rec.like_count = aw.like_count or rec.like_count
-                        rec.cover_url = aw.cover or rec.cover_url
-                        rec.media_json = json.dumps([{"url": m.url, "kind": m.kind,
-                                                      "ext": m.ext, "index": m.index}
-                                                     for m in aw.medias])
-                        s.add(rec); s.commit()
+                    target = "、".join(json.loads(job.keywords or "[]"))
+                except (TypeError, ValueError):
+                    target = job.keywords
             else:
-                with get_session() as s:
-                    rec = s.get(ContentRecord, record_id)
-                    if rec:
-                        rec.download_status = "failed"
-                        rec.error = derr or "重拉详情仍无媒体(笔记可能已删/私密)"
-                        s.add(rec); s.commit()
-                return {"ok": False, "error": derr or "重拉详情仍无媒体"}
-        elif not media_json or not aw.medias:
-            with get_session() as s:
-                rec = s.get(ContentRecord, record_id)
-                if rec:
-                    rec.download_status = "failed"
-                    rec.error = "无媒体直链快照,请对该目标重新抓取"
-                    s.add(rec); s.commit()
-            return {"ok": False, "error": "无媒体直链快照"}
-
-        ok, path, err = await self.downloader.download_aweme(
-            aw, base_dir, self._dl_proxy(acc_proxy))
-        with get_session() as s:
-            rec = s.get(ContentRecord, record_id)
-            if rec:
-                rec.download_status = "done" if ok else "failed"
-                rec.local_path = path
-                rec.error = err
-                s.add(rec); s.commit()
-        return {"ok": ok, "error": err}
-
-    async def _retry_failed(self):
-        """自动重试失败且未超过上限的作品。"""
-        with get_session() as s:
-            ids = list(s.exec(
-                select(ContentRecord.id)
-                .where(ContentRecord.download_status == "failed")
-                .where(ContentRecord.retry_count < MAX_AUTO_RETRY)).all())
-        for rid in ids:
-            await self.retry_download(rid)
+                target = job.source_name or job.source_type
+            record_account_operation(
+                platform=job.platform, account_id=job.account_id,
+                task_type="collection", task_id=job.id, action=action,
+                status=status, target=target, channel="worker",
+                risk_signal=risk_signal, detail=detail,
+                duration_ms=duration_ms)
+        except Exception:
+            log.exception("record collection operation failed for job %s", job.id)

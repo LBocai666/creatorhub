@@ -1,36 +1,53 @@
 # CreatorHub
 
-> 本地运行的多平台内容管理面板，支持 **抖音 / 小红书 / 快手 / 视频号**。
+本地运行的多平台内容管理工作台，支持 **抖音 / 小红书 / 海外小红书 / 快手 / 视频号 / TikTok / 哔哩哔哩 / Instagram / Twitter / Facebook / YouTube**。
 
-CreatorHub 使用 Python + FastAPI 提供统一 Web 界面，用于管理账号、监控作品与评论、下载内容、发布作品和接收通知。账号登录态、数据库及媒体文件均保存在本地。
+[在线预览](https://3441293738.github.io/creatorhub/) · [平台能力](#平台能力) · [使用指南](https://3441293738.github.io/creatorhub/guide/) · [下载安装](https://github.com/3441293738/creatorhub/releases/latest) · [问题反馈](https://github.com/3441293738/creatorhub/issues) · [赞赏与交流](#赞赏与交流) · [授权说明](#授权说明)
+
+<p align="center">
+  <a href="https://3441293738.github.io/creatorhub/">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="assets/hero-banner-dark.svg">
+      <img alt="CreatorHub 本地多平台内容管理工作台动态架构预览" src="assets/hero-banner.svg" width="100%">
+    </picture>
+  </a>
+</p>
+
+统一管理多平台账号矩阵、汇总预览全站内容、采集与监控动态、下载素材、提取视频/图文文案与 AI 拆解、视频二创与爆款复刻，并执行跨平台发布与互动任务。账号登录态、数据库与媒体文件保存在本地，各平台能力以[使用指南](https://3441293738.github.io/creatorhub/guide/#welcome)为准。
+
+> 在线预览使用脱敏示例数据，仅展示界面与交互；真实登录、采集、下载和发布需要在本地运行。
 
 ## 平台能力
 
-| 功能 | 抖音 | 小红书 | 快手 | 视频号 |
-|---|:---:|:---:|:---:|:---:|
-| 登录 | 扫码 / 创作者 / Cookie | 扫码 | 扫码 / 创作者 | 扫码 |
-| 作品监控 | ✅ | ✅ 创作者 / 关键词 | ✅ | 仅本账号 |
-| 评论监控 | ✅ | ✅ | ✅ | 仅本账号 |
-| 内容下载 | ✅ 可选画质 | ✅ 图集 / 视频 | ✅ | — |
-| 发布 | ✅ | ✅ | ✅ | ✅ |
-| 自动评论 / 回复 | ✅ | ✅ | ✅ | — |
-| 本账号管理 | 作品 / 关注 / 粉丝 / 私信 | 作品 / 关注 / 粉丝 / 私信 | 作品 / 关注 / 粉丝 | 作品 / 数据 / 评论 |
-| 通知 | Bark / 钉钉 / Telegram | Bark / 钉钉 / Telegram | Bark / 钉钉 / Telegram | Bark / 钉钉 / Telegram |
+| 平台 | 主要功能 |
+|---|---|
+| 抖音 | 主页作品 / 评论 / 弹幕监控、关键词采集、下载、发布与私信管理 |
+| 小红书 | 主页笔记 / 评论监控、关键词采集、下载、发布与私信管理 |
+| 海外小红书 | 四域名隔离（`rednote.com`）、关键词采集、主页作品与只读评论监控、下载、本账号作品管理与图文视频发布 |
+| 快手 | 主页作品 / 评论监控、关键词采集、下载与发布 |
+| 视频号 | 本账号作品、数据与发布；连接本机微信后支持关键词采集、主页作品 / 评论监控与加密视频下载 |
+| TikTok | 关键词视频采集、主页作品 / 评论监控、下载、视频发布与用户互动 |
+| 哔哩哔哩 | 关键词采集、UP 主空间视频与动态监控、评论 / XML 弹幕监控、下载、分区投稿 / 图文动态发布与私信管理 |
+| Instagram | 关键词 / 话题采集、主页作品与评论监控、轮播与 Reels 下载、单图 / 轮播 / Reels / Story 发布与 Direct 私信管理 |
+| Twitter | 关键词推文采集、主页作品与回复监控、高清原图与最高码率视频下载、纯文本 / 最多 4 图 / 单视频发推（含回复权限与首评串推）、转推 / 引用与私信管理 |
+| Facebook | SSR + 动态 GraphQL 协议直采与隔离浏览器回退、关键词动态采集、个人/公共主页/群组作品与评论监控、帖子/Reels/Watch 媒体下载、多目标发布（个人动态 / Profile+ 公共主页 `i_user` 切换 / 群组 / Story 与首评）、7 种表情赞/分享/加群/加好友与 Messenger 私信管理 |
+| YouTube | SSR `ytInitialData` + Innertube Web (`/youtubei/v1/*`) + `SAPISIDHASH` 协议直采与隔离浏览器回退、关键词筛选采集、频道视频与 Shorts 主页监控及评论监控、`yt-dlp` + FFmpeg 无损合流下载、YouTube Studio 视频/Shorts 上传（多频道切换/标签/播单/缩略图/首映/首评）、点赞/点踩/订阅/评论互动与真实观看养号 |
 
-> 视频号只支持创作者助手中的本账号数据，不支持监控或下载他人作品。
+> 视频号读取他人内容和下载视频需要先在「设置 → 视频号微信通道」连接本机已登录的桌面微信；TikTok 当前支持单视频发布，暂不支持图文发布与直播。详细能力、操作步骤和使用限制见[使用指南](https://3441293738.github.io/creatorhub/guide/#welcome)。
 
 ## 快速开始
 
-### 环境要求
+### Windows 安装版（推荐）
 
-- Python 3.10+
-- 桌面环境（扫码登录时需要弹出浏览器）
-- Node.js 18+（仅小红书发布需要）
-- 系统 ffmpeg（可选；未安装时自动使用 Python 依赖附带的 ffmpeg）
+1. 在 [Releases](https://github.com/3441293738/creatorhub/releases/latest) 的 Assets 中下载 `CreatorHub-Setup-版本-windows-x64.exe`。
+2. 双击运行安装向导，可保持默认位置或自由选择其他磁盘目录（如 `D:\CreatorHub`）安装，完成后通过快捷方式启动。
+3. 新版启动后自动准备工作台，打开面板并登录账号即可使用。
 
-### 一键启动
+适用于 Windows 10/11 x64，无需手动安装 Python；安装与首次启动请保持联网。版本更新见[更新与备份](https://3441293738.github.io/creatorhub/guide/#backup)。
 
-克隆项目：
+### 源码运行（开发者 / macOS / Linux）
+
+准备 Python 3.10+ 和桌面环境，其他依赖与平台要求见[安装指南](https://3441293738.github.io/creatorhub/guide/#install)。
 
 ```bash
 git clone https://github.com/3441293738/creatorhub.git
@@ -39,7 +56,7 @@ cd creatorhub
 
 Windows：
 
-```bat
+```powershell
 .\start.cmd
 ```
 
@@ -50,193 +67,99 @@ chmod +x start.sh
 ./start.sh
 ```
 
-首次运行会自动创建虚拟环境、安装依赖和 Chromium、生成 `config.yaml`，随后打开：
+首次运行自动准备虚拟环境、Python 依赖、浏览器组件和 `config.yaml`，随后打开 `http://127.0.0.1:8000`。
 
-```text
-http://127.0.0.1:8000
-```
+## 使用文档
 
-常用命令：
+详细功能、平台差异、操作步骤和配置统一维护在 **[使用指南](https://3441293738.github.io/creatorhub/guide/)**：
 
-```bash
-.\start.cmd install        # 重新安装或更新依赖
-.\start.cmd check          # 环境自检
-.\start.cmd --no-open      # 启动后不自动打开页面
-.\start.cmd --port 8080    # 使用其他端口
-.\start.cmd --reload       # 开发模式
-```
+- 按平台上手：[抖音](https://3441293738.github.io/creatorhub/guide/douyin/) · [小红书](https://3441293738.github.io/creatorhub/guide/xhs/) · [海外小红书](https://3441293738.github.io/creatorhub/guide/rednote/) · [快手](https://3441293738.github.io/creatorhub/guide/kuaishou/) · [视频号](https://3441293738.github.io/creatorhub/guide/shipinhao/) · [TikTok](https://3441293738.github.io/creatorhub/guide/tiktok/) · [哔哩哔哩](https://3441293738.github.io/creatorhub/guide/bilibili/) · [Instagram](https://3441293738.github.io/creatorhub/guide/instagram/) · [Twitter](https://3441293738.github.io/creatorhub/guide/twitter/) · [Facebook](https://3441293738.github.io/creatorhub/guide/facebook/) · [YouTube](https://3441293738.github.io/creatorhub/guide/youtube/)
+- 日常使用：[全平台矩阵与汇总预览](https://3441293738.github.io/creatorhub/guide/#matrix) · [文案提取与 AI 拆解](https://3441293738.github.io/creatorhub/guide/#transcripts) · [视频二创与爆款复刻](https://3441293738.github.io/creatorhub/guide/#remix) · [功能手册](https://3441293738.github.io/creatorhub/guide/#monitor) · [配置与账号环境](https://3441293738.github.io/creatorhub/guide/#settings) · [更新与备份](https://3441293738.github.io/creatorhub/guide/#backup)
+- 开发参考：[配置示例](config.example.yaml) · [更新日志](CHANGELOG.md) · [文档维护](guide/README.md)
 
-> macOS / Linux 将 `.\start.cmd` 换成 `./start.sh`。
+## 技术栈
 
-<details>
-<summary>手动安装</summary>
+基于 Python、FastAPI、SQLite 与兼容 Playwright 的浏览器自动化接口。浏览器按平台使用系统 Chrome/CDP 或 [Patchright](https://github.com/Kaliiiiiiiiii-Vinyzu/patchright)。
 
-```bash
-python -m venv .venv
+## Star History
 
-# Windows
-.venv\Scripts\activate
-
-# macOS / Linux
-source .venv/bin/activate
-
-python -m pip install -r requirements.txt
-python -m playwright install chromium
-
-# 复制 config.example.yaml 为 config.yaml 后启动
-python selftest.py
-python -m uvicorn app.main:app --host 0.0.0.0 --port 8000
-```
-
-使用小红书发布功能时，还需安装 Node.js 依赖：
-
-```bash
-npm install
-```
-
-</details>
-
-## 界面预览
-
-### 总览
-
-![总览面板](assets/screenshots/overview-douyin.png)
-
-### 账号与代理
-
-![账号登录与代理池](assets/screenshots/accounts-proxy.png)
-
-### 作品监控
-
-![作品监控与下载](assets/screenshots/monitor-posts.png)
-
-### 评论监控
-
-![评论监控](assets/screenshots/monitor-comments.png)
-
-## 基本使用
-
-### 1. 添加账号
-
-1. 在顶部选择平台。
-2. 打开左侧「账号」。
-3. 选择扫码、创作者登录或 Cookie 登录。
-4. 登录完成后，可在账号列表中刷新资料、检测状态或重新登录。
-
-小红书扫码会依次获取读取态和创作态；需要发布时，请在跳转到创作平台后完成登录再关闭窗口。添加笔记或创作者监控时，建议使用包含 `xsec_token` 的完整链接。
-
-### 2. 监控与下载
-
-- **作品监控**：添加创作者主页、作品链接、短链或平台 ID，发现新作品后自动入库。
-- **评论监控**：可订阅单条作品，也可监控账号近期作品的评论。
-- **链接下载**：粘贴完整分享文案或链接，自动提取地址并下载。
-- **历史内容**：新增目标默认只监控订阅后的作品，也可选择回填最近若干条。
-
-下载支持断点续传和失败重试；抖音可选画质，小红书支持图集和视频。
-
-### 3. 发布与转发
-
-- 小红书支持图集、视频和定时发布。
-- 抖音、快手和视频号通过对应创作平台发布。
-- 已下载的抖音作品可转发到小红书或视频号，小红书作品可转发到抖音；发布前可修改标题、正文和话题。
-
-### 4. 本账号与通知
-
-- 「本账号」中可同步自己的作品、关注、粉丝和私信，具体能力因平台而异。
-- 可启用作品健康监控，对零播放、违规或下架状态发送提醒。
-- 通知渠道支持 Bark、钉钉和 Telegram。
-
-> 自动评论、回复、私信及关注操作受平台风控影响，建议低频使用。
-
-## 配置
-
-首次启动会从 `config.example.yaml` 生成 `config.yaml`。大部分常用选项也可以在 Web 面板的「设置」中修改。
-
-```yaml
-engine:
-  scan_interval_seconds: 300         # 默认轮询间隔
-  monitor_initial_backfill_count: 0  # 0=只监控新作品，-1=尽可能回填
-  worker_pool_size: 2                # 下载并发数
-  scan_concurrency: 2                # 抓取并发数
-  account_check_interval_seconds: 1800
-  media_dir: ./data/media
-  work_health_enabled: false
-
-storage:
-  db_path: ./data/creatorhub.db
-
-proxies: []
-  # - http://user:pass@host:port
-  # - socks5://user:pass@host:port
-```
-
-完整配置及说明见 [`config.example.yaml`](config.example.yaml)。
-
-- `config.yaml`、数据库、登录态和媒体文件默认不会提交到 Git。
-- 每个账号使用独立浏览器配置目录；如使用代理，建议为账号绑定稳定的独立代理。
-- 数据库字段会在启动时自动迁移，升级后通常无需删除旧数据库。
-
-## 分享链接命令行下载
-
-只解析链接，不访问网络：
-
-```bash
-python -m app.engine.share_downloader --links-only "完整分享文案或链接"
-```
-
-下载内容：
-
-```bash
-python -m app.engine.share_downloader "完整分享文案或链接" -o ./data/media/share -q 1080
-```
-
-在 Web 面板中也可以直接使用「链接下载」。
-
-## 常见问题
-
-| 问题 | 处理方式 |
-|---|---|
-| macOS 安装依赖时报 `command /usr/bin/clang++ failed with code 1` | 更新代码后删除旧的 `.venv`，再运行 `./start.sh install`。旧版 `playwright==1.49.1` 固定依赖不支持 Python 3.14 wheel 的 `greenlet==3.1.1`，会错误地退回本地编译；当前依赖已更新，并会先升级 pip/setuptools/wheel。 |
-| Playwright 启动失败或找不到浏览器 | 运行 `python -m playwright install chromium` |
-| 扫码登录没有弹窗 | 确认当前机器有桌面环境；抖音也可使用 Cookie 登录 |
-| Windows 下出现 Playwright 子进程错误 | 使用单 worker 启动，不要添加 `--workers` |
-| 抓取不到作品或评论 | 检查登录态、目标链接和网络状态，必要时重新登录并降低频率 |
-| 小红书链接解析失败 | 重新复制包含有效 `xsec_token` 的完整链接 |
-| 仅音频仍得到 MP4，或视频没有声音/画质受限 | 重新运行安装命令更新依赖；也可安装系统 ffmpeg 并加入 `PATH` |
-
-仍有问题可提交 [Issue](https://github.com/3441293738/creatorhub/issues)，并附上平台、操作步骤和服务端错误日志。
-
-## 数据目录
-
-```text
-data/
-├─ creatorhub.db   # SQLite 数据库
-├─ media/          # 下载内容
-└─ profiles/       # 账号浏览器配置与登录态
-```
-
-备份项目前，建议一并备份 `config.yaml` 和 `data/`。
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/3441293738/creatorhub/star-history/assets/star-history-dark.svg">
+  <img alt="CreatorHub Star History Chart" src="https://raw.githubusercontent.com/3441293738/creatorhub/star-history/assets/star-history.svg">
+</picture>
 
 ## 赞助商
 
 <p align="center">
   <a href="https://www.ipwo.net/?code=PPBFE3E2F" target="_blank" rel="noopener noreferrer">
-    <img src="assets/sponsors/ipwo-banner.png" alt="IPWO 爬虫住宅代理" width="100%">
+    <img src="assets/sponsors/ipwo-banner.jpg" alt="IPWO 住宅代理：195+ 地区，多协议适配，动态 / 静态 / 不限量代理" width="100%">
   </a>
 </p>
 
 <p align="center">
   <a href="https://www.ipwo.net/?code=PPBFE3E2F" target="_blank" rel="noopener noreferrer">IPWO</a>
-  提供稳定的住宅代理网络，适用于公开数据采集、接口调试、自动化测试与多地区访问验证等合规场景。
-  支持 HTTP / HTTPS / SOCKS5，优惠码：<code>0201</code>。
+  住宅代理资源，适用于爬虫开发、数据研究、市场分析等场景，为开发者探索更多数据应用方向提供支持。
   <br>
-  请在合法授权并遵守目标站点条款的前提下使用。
+  覆盖 195+ 地区，包含动态代理 / 静态代理 / 不限量代理，支持 HTTP / HTTPS / SOCKS5 多种协议。
+  可免费试用，优惠折扣码：<code>0201</code>。
+</p>
+
+## 赞赏与交流
+
+如果 CreatorHub 对你有帮助，欢迎自愿赞赏，支持项目持续维护与改进。
+
+欢迎加入 **CreatorHub 交流群**，交流使用经验、问题反馈和功能建议。
+
+<table>
+  <tr>
+    <th align="center" width="25%">赞赏支持</th>
+    <th align="center" width="25%">微信交流群</th>
+    <th align="center" width="25%">QQ 交流群</th>
+    <th align="center" width="25%">添加作者微信</th>
+  </tr>
+  <tr>
+    <td align="center" valign="middle">
+      <a href="assets/community/wechat-reward.jpg">
+        <img src="assets/community/wechat-reward.jpg" alt="CreatorHub 作者微信赞赏码" width="200">
+      </a>
+    </td>
+    <td align="center" valign="middle">
+      <a href="assets/community/wechat-group.png">
+        <img src="assets/community/wechat-group.png" alt="CreatorHub 微信交流群二维码" width="200">
+      </a>
+    </td>
+    <td align="center" valign="middle">
+      <a href="assets/community/qq-group.jpg">
+        <img src="assets/community/qq-group.jpg" alt="CreatorHub QQ 交流群二维码，群号 1048219261" width="200">
+      </a>
+    </td>
+    <td align="center" valign="middle">
+      <a href="assets/community/wechat-personal.jpg">
+        <img src="assets/community/wechat-personal.jpg" alt="作者个人微信二维码，扫码添加好友" width="200">
+      </a>
+    </td>
+  </tr>
+</table>
+
+<p align="center">
+  使用微信扫码赞赏、加入微信群或添加作者；QQ 群可用 QQ 扫码，或搜索群号 <b>1048219261</b> 加入。点击图片可查看原图。
+  <br>
+  赞赏金额随心，感谢每一份支持！入群遇到问题，也可以添加作者微信联系。
 </p>
 
 ## 友链
 
 - [LINUX DO](https://linux.do/) — 感谢社区提供的帮助与支持。
 
-## 使用说明
+## 使用须知
 
-本项目用于技术学习和个人内容管理，不提供账号、Cookie、代理或平台数据。使用时请遵守目标平台规则及所在地法律法规，并尊重内容版权和个人隐私。
+本项目用于技术学习与合规的内容管理，不提供账号、Cookie、代理或平台数据。使用时请遵守目标平台规则及所在地法律法规，并尊重内容版权和个人隐私。
+
+## 授权说明
+
+本项目采用**源码公开（Source-Available）**自定义授权（详见 [LICENSE](LICENSE)），而非标准 OSI 开源协议：
+
+- **个人非商业用途**：免费授权，可直接下载、运行、学习及个人日常使用，无需提前申请。
+- **商业用途（不收取授权费，须书面确认）**：企业、团队、工作室、MCN 等商业主体用于内部业务场景时，**不收取任何授权费**，但须在使用前通过上方[作者微信](#赞赏与交流)或 [GitHub Issue](https://github.com/3441293738/creatorhub/issues) 联系作者完成书面确认（说明使用主体与使用场景即可）。
+- **限制条款**：未经作者另行明确书面许可，禁止将本项目（含源码、安装包或修改衍生版本）直接或变相出售、付费分发、去版权换皮套壳，或封装为商业 SaaS / 付费代管服务对外提供。
+- **免责声明**：本软件按“现状（AS IS）”提供，个人免费使用及商业书面确认均不包含商业 SLA、售后保障或连带法律责任。
